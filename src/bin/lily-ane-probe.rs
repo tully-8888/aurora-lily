@@ -8,8 +8,8 @@
 //!   sharing + `SYNC_FILE` external semaphore GPU->GPU fencing end-to-end.
 //! - `ane-v1-check`: test `ANE_BO_INIT` mmap import into Borealis on ABI v1 (M1).
 //! - `ane-h16-run`: load an `.hwx` program onto ABI v3 (M3/M4/M5), test
-//!   `ane_h16_mmap` zero-copy import into Borealis, and benchmark ANE -> GPU
-//!   handoff vs. copy-mode execution.
+//!   zero-copy import into Borealis via host memory or dma-buf, and benchmark
+//!   ANE -> GPU handoff vs. copy-mode execution.
 //! - `ane-linear-bench`: compile an H16/H17 dense linear (`conv1x1`) `.hwx` on
 //!   the fly (FP16, INT8, or INT4), verify against CPU f32 matmul, benchmark
 //!   in-place and `dma-buf` + `sync_file` zero-copy Borealis handoff, and
@@ -429,6 +429,38 @@ mod linux {
         Ok(())
     }
 
+    // Keep input positions as None so output slots retain their original surface indices.
+    fn verify_copy_vs_in_place_outputs<'a>(
+        surfaces: impl IntoIterator<Item = Option<&'a [u8]>>,
+        copy: &[Vec<u8>],
+    ) -> Result<(usize, usize)> {
+        let mut slot = 0;
+        let mut total = 0;
+        for (index, surface) in surfaces.into_iter().enumerate() {
+            let Some(actual) = surface else { continue };
+            let expected = copy.get(index).with_context(|| {
+                format!("output slot {slot} (surface {index}): missing copy buffer")
+            })?;
+            ensure!(
+                actual.len() == expected.len(),
+                "output slot {slot} (surface {index}): byte length mismatch (in-place {}, copy {})",
+                actual.len(),
+                expected.len()
+            );
+            if let Some(offset) = actual.iter().zip(expected).position(|(a, b)| a != b)
+            {
+                bail!(
+                    "output slot {slot} (surface {index}): in-place and copy differ at byte offset {offset} of {} bytes",
+                    actual.len()
+                );
+            }
+            slot += 1;
+            total += actual.len();
+        }
+        ensure!(slot > 0, "loaded HWX has no output surface");
+        Ok((slot, total))
+    }
+
     fn cmd_ane_h16_run(
         hwx_path: PathBuf,
         sections_dir: Option<PathBuf>,
@@ -531,46 +563,63 @@ mod linux {
             .collect();
         // SAFETY: `copy_descs` point to live `copy_bufs_owned` allocations; no concurrent access.
         unsafe { prog.exec_copy(&copy_descs)? };
-        let ref_out = copy_bufs_owned[out_idx].clone();
 
         // Run once in-place and verify byte-exact match against copy mode.
         prog.exec_in_place()?;
-        // SAFETY: `exec_in_place` completed before reading output surface.
-        ensure!(
-            unsafe { maps[out_idx].as_slice() } == ref_out.as_slice(),
-            "in-place ANE output differed from copy-mode output"
-        );
+        let surfaces = maps.iter().map(|m| {
+            // SAFETY: In-place execution completed and the iterator is consumed before GPU import.
+            m.is_output().then(|| unsafe { m.as_slice() })
+        });
+        let (outputs, bytes) =
+            verify_copy_vs_in_place_outputs(surfaces, &copy_bufs_owned)?;
         println!(
-            "in-place ANE execution verified byte-identical to copy mode ({} bytes)",
-            ref_out.len()
+            "in-place ANE execution verified byte-identical to copy mode (outputs: {outputs}, bytes: {bytes})"
         );
 
-        // Test zero-copy Borealis import of the mapped ANE output surface via
-        // VK_EXT_external_memory_host when supported by the Vulkan device.
         let ctx = MetalContext::new().context("initializing Vulkan context")?;
         println!(
-            "testing VK_EXT_external_memory_host import of ANE output surface into {}...",
+            "testing VK_EXT_external_memory_host import of ANE output slot 0 (surface {out_idx}) into {}...",
             ctx.device_name()
         );
         let out_map = &maps[out_idx];
-        // SAFETY: `maps` outlives `gpu_out` (dropped before `maps`).
-        let gpu_out = match unsafe {
+        let caps = ctx.external_interop_caps();
+        // SAFETY: The output stays mapped until the GPU buffer is dropped.
+        let host = unsafe {
             ctx.new_buffer_no_copy(out_map.as_non_null(), out_map.mapped_len())
-        } {
-            Ok(b) => b,
+        };
+        let (gpu_out, dma_buf) = match host {
+            Ok(buffer) => (buffer, false),
             Err(e) => {
-                bail!(
-                    "Borealis rejected VK_EXT_external_memory_host on ane_h16_mmap output \
-                     (use dma-buf export via H16_EXPORT_DMABUF on accel/ane v3.2+): {e:#}"
+                // A read-only ANE mapping can fail host import even when the
+                // same pages can be shared as a read-only dma-buf.
+                ensure!(
+                    prog.info().supports_h16_dmabuf_sync()
+                        && caps.dma_buf
+                        && caps.queue_family_foreign,
+                    "Borealis rejected host import and dma-buf is unavailable: {e:#}"
                 );
+                println!("Borealis rejected host import ({e:#}), trying dma-buf");
+                let fd = prog.export_surface_dmabuf(out_idx, false)?;
+                (ctx.import_dma_buf_device_only(fd, out_map.mapped_len())?, true)
             }
         };
 
         let gpu_dst = ctx.new_buffer(out_map.byte_len())?;
-        let pass = ctx.begin()?;
-        pass.set_short();
-        pass.copy_buffer(&gpu_out, 0, &gpu_dst, 0, out_map.byte_len())?;
-        pass.commit_wait()?;
+        // Both EXEC and commit_wait block. Transfer ownership on every
+        // dma-buf read so the next ANE execution can write the surface.
+        let read_output = || -> Result<()> {
+            let pass = ctx.begin()?;
+            pass.set_short();
+            if dma_buf {
+                pass.external_buffer_acquire(&gpu_out)?;
+            }
+            pass.copy_buffer(&gpu_out, 0, &gpu_dst, 0, out_map.byte_len())?;
+            if dma_buf {
+                pass.external_buffer_release(&gpu_out)?;
+            }
+            pass.commit_wait()
+        };
+        read_output()?;
         // SAFETY: `gpu_dst` holds `out_map.byte_len()` bytes.
         let gpu_seen = unsafe {
             core::slice::from_raw_parts(
@@ -579,11 +628,12 @@ mod linux {
             )
         };
         ensure!(
-            gpu_seen == ref_out.as_slice(),
+            gpu_seen == copy_bufs_owned[out_idx].as_slice(),
             "zero-copy GPU read of ANE output surface mismatched reference output"
         );
         println!(
-            "ZERO-COPY ANE -> BOREALIS VERIFIED: gpu_addr={:#x}, {} bytes byte-identical!",
+            "ZERO-COPY ANE -> BOREALIS VERIFIED: {}, gpu_addr={:#x}, {} bytes byte-identical!",
+            if dma_buf { "dma-buf" } else { "host memory" },
             gpu_out.address(),
             out_map.byte_len()
         );
@@ -592,10 +642,7 @@ mod linux {
         let t_zc = Instant::now();
         for _ in 0..iters {
             prog.exec_in_place()?;
-            let pass = ctx.begin()?;
-            pass.set_short();
-            pass.copy_buffer(&gpu_out, 0, &gpu_dst, 0, out_map.byte_len())?;
-            pass.commit_wait()?;
+            read_output()?;
         }
         let zc_us = t_zc.elapsed().as_secs_f64() * 1e6 / iters.max(1) as f64;
 
@@ -1587,5 +1634,44 @@ mod linux {
             println!("run {r}: encode {}x{} in {:.3}s", grid, grid, ts.elapsed().as_secs_f64());
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::verify_copy_vs_in_place_outputs as verify;
+
+        #[test]
+        fn single_output() {
+            let copy = [vec![1, 2]];
+            assert_eq!(verify([Some(&[1, 2][..])], &copy).unwrap(), (1, 2));
+            let err = verify([Some(&[3, 2][..])], &copy).unwrap_err();
+            assert!(err.to_string().contains("slot 0 (surface 0)"));
+        }
+
+        #[test]
+        fn interleaved_outputs_check_the_last_byte_of_the_second_output() {
+            let copy = [vec![9], vec![1], vec![8], vec![2, 3, 4]];
+            let check = |last| {
+                verify([None, Some(&[1][..]), None, Some(&[2, 3, last][..])], &copy)
+            };
+            assert_eq!(check(4).unwrap(), (2, 4));
+            let err = check(4 ^ 1).unwrap_err().to_string();
+            assert!(err.contains("slot 1 (surface 3)"));
+            assert!(err.contains("byte offset 2 of 3 bytes"));
+        }
+
+        #[test]
+        fn no_outputs() {
+            let err = verify([None], &[vec![1]]).unwrap_err();
+            assert!(err.to_string().contains("no output surface"));
+        }
+
+        #[test]
+        fn different_output_lengths() {
+            let err = verify([Some(&[1][..])], &[vec![1, 2]]).unwrap_err();
+            assert!(
+                err.to_string().contains("byte length mismatch (in-place 1, copy 2)")
+            );
+        }
     }
 }
