@@ -19,6 +19,138 @@ fn main() -> anyhow::Result<()> {
     linux::run()
 }
 
+mod validity {
+    //! Checks a benchmark must pass before it may report a speed: a program that
+    //! computes NaN, or a loop that never ran, has none.
+
+    use anyhow::{Result, ensure};
+
+    pub fn check_iters(iters: usize) -> Result<()> {
+        ensure!(iters > 0, "--iters must be greater than zero");
+        Ok(())
+    }
+
+    /// Running error statistics of ANE outputs against their CPU reference.
+    #[derive(Default)]
+    pub struct Parity {
+        checked: usize,
+        max_abs: f64,
+        max_rel: f64,
+        sum_sq_err: f64,
+        ref_norm_sq: f64,
+        got_norm_sq: f64,
+        dot: f64,
+    }
+
+    pub struct ParityMetrics {
+        pub max_abs: f64,
+        pub max_rel: f64,
+        pub rmse: f64,
+        pub rel_l2: f64,
+        pub cosine: f64,
+    }
+
+    impl Parity {
+        pub fn compare(
+            &mut self,
+            row: usize,
+            col: usize,
+            reference: f64,
+            got: f64,
+        ) -> Result<()> {
+            // Checked per value because `f64::max` silently discards a NaN error.
+            ensure!(
+                reference.is_finite() && got.is_finite(),
+                "non-finite parity at row={row} col={col}: reference={reference} actual={got}"
+            );
+            let err = (got - reference).abs();
+            self.max_abs = self.max_abs.max(err);
+            self.max_rel = self.max_rel.max(err / reference.abs().max(1e-3));
+            self.sum_sq_err += err * err;
+            self.ref_norm_sq += reference * reference;
+            self.got_norm_sq += got * got;
+            self.dot += reference * got;
+            self.checked += 1;
+            Ok(())
+        }
+
+        pub fn finish(self) -> Result<ParityMetrics> {
+            ensure!(self.checked > 0, "no values compared for parity");
+            let rmse = (self.sum_sq_err / self.checked as f64).sqrt();
+            let rel_l2 = (self.sum_sq_err / self.ref_norm_sq.max(1e-12)).sqrt();
+            let cosine = self.dot
+                / (self.ref_norm_sq.sqrt() * self.got_norm_sq.sqrt()).max(1e-12);
+            ensure!(
+                [self.max_abs, self.max_rel, rmse, rel_l2, cosine]
+                    .into_iter()
+                    .all(f64::is_finite),
+                "non-finite parity metrics after {} comparisons",
+                self.checked
+            );
+            Ok(ParityMetrics {
+                max_abs: self.max_abs,
+                max_rel: self.max_rel,
+                rmse,
+                rel_l2,
+                cosine,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use half::f16;
+
+        #[test]
+        fn rejects_nonfinite_operands_at_their_coordinates() {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for (reference, got) in [(1.0, bad), (bad, 1.0)] {
+                    let mut parity = Parity::default();
+                    parity.compare(0, 0, 1.0, 1.0).unwrap();
+                    let err = parity.compare(3, 7, reference, got).unwrap_err();
+                    assert!(err.to_string().contains(&format!(
+                        "row=3 col=7: reference={reference} actual={got}"
+                    )));
+                }
+            }
+        }
+
+        #[test]
+        fn rejects_empty_or_overflowed_metrics() {
+            assert!(Parity::default().finish().is_err());
+            let mut parity = Parity::default();
+            parity.compare(0, 0, 0.0, f64::MAX).unwrap();
+            assert!(parity.finish().is_err());
+        }
+
+        #[test]
+        fn all_zero_parity_is_finite() {
+            let mut parity = Parity::default();
+            parity.compare(0, 0, 0.0, 0.0).unwrap();
+            let m = parity.finish().unwrap();
+            assert_eq!([m.max_abs, m.max_rel, m.rmse, m.rel_l2, m.cosine], [0.0; 5]);
+        }
+
+        #[test]
+        fn reports_fp16_rounding() {
+            let mut parity = Parity::default();
+            let got = f16::from_f64(0.1).to_f64();
+            parity.compare(0, 0, 0.1, got).unwrap();
+            parity.compare(0, 1, 0.0, 0.0).unwrap();
+            let m = parity.finish().unwrap();
+            assert_eq!(m.max_abs, (0.1 - got).abs());
+            assert!(m.rmse > 0.0 && m.rmse < m.max_abs);
+        }
+
+        #[test]
+        fn requires_measured_iterations() {
+            assert!(check_iters(0).is_err());
+            check_iters(1).unwrap();
+        }
+    }
+}
+
 mod linux {
     use std::path::PathBuf;
     use std::time::Instant;
@@ -43,6 +175,8 @@ mod linux {
     use lily::kernels::gemm::gemm_bf16_nt;
     use lily::metal::MetalContext;
     use lily::tensor::{DType, Tensor};
+
+    use super::validity::{Parity, ParityMetrics, check_iters};
 
     #[derive(Clone, Copy, Debug, ValueEnum)]
     enum QuantArg {
@@ -647,6 +781,7 @@ mod linux {
         device: Option<PathBuf>,
         iters: usize,
     ) -> Result<()> {
+        check_iters(iters)?;
         let dev_info = match device {
             Some(p) => lily::ane::probe_device(&p)?
                 .ok_or_else(|| anyhow!("{} is not an ANE accel node", p.display()))?,
@@ -802,11 +937,7 @@ mod linux {
                 .map(|&h| f16::from_bits(h).to_f32())
                 .collect()
         };
-        let mut max_abs_err = 0.0f64;
-        let mut max_rel_err = 0.0f64;
-        let mut sum_sq_err = 0.0f64;
-        let mut ref_norm_sq = 0.0f64;
-        let mut checked = 0usize;
+        let mut parity = Parity::default();
         for &row in &verify_rows {
             let xr = x_f32_row(row);
             for o in 0..n {
@@ -819,20 +950,13 @@ mod linux {
                     acc += f64::from(f16::from_bits(b[o]).to_f32());
                 }
                 let got = f64::from(f16::from_bits(ane_out_f16[row * n + o]).to_f32());
-                let abs_e = (got - acc).abs();
-                let rel_e = abs_e / acc.abs().max(1e-3);
-                max_abs_err = max_abs_err.max(abs_e);
-                max_rel_err = max_rel_err.max(rel_e);
-                sum_sq_err += abs_e * abs_e;
-                ref_norm_sq += acc * acc;
-                checked += 1;
+                parity.compare(row, o, acc, got)?;
             }
         }
-        let rmse = (sum_sq_err / checked.max(1) as f64).sqrt();
-        let rel_l2 = (sum_sq_err / ref_norm_sq.max(1e-12)).sqrt();
+        let ParityMetrics { max_abs, max_rel, rmse, rel_l2, .. } = parity.finish()?;
         println!(
-            "CPU f32 parity ({}/{} rows x {n} cols): max_abs={max_abs_err:.4e}, \
-             max_rel={max_rel_err:.4e}, rmse={rmse:.4e}, rel_l2={rel_l2:.4e}",
+            "CPU f32 parity ({}/{} rows x {n} cols): max_abs={max_abs:.4e}, \
+             max_rel={max_rel:.4e}, rmse={rmse:.4e}, rel_l2={rel_l2:.4e}",
             verify_rows.len(),
             m
         );
@@ -846,7 +970,7 @@ mod linux {
         for _ in 0..iters {
             prog.exec_in_place()?;
         }
-        let ane_s = t_ane.elapsed().as_secs_f64() / iters.max(1) as f64;
+        let ane_s = t_ane.elapsed().as_secs_f64() / iters as f64;
         let ane_us = ane_s * 1e6;
         let ane_tflops = flops / (ane_s * 1e12);
         let ane_bw_gbs = (compiled.kernel_bytes as f64) / (ane_s * 1e9);
@@ -978,8 +1102,7 @@ mod linux {
                     for _ in 0..iters {
                         run_ane_to_gpu()?;
                     }
-                    let chain_us =
-                        t_chain.elapsed().as_secs_f64() * 1e6 / iters.max(1) as f64;
+                    let chain_us = t_chain.elapsed().as_secs_f64() * 1e6 / iters as f64;
                     println!(
                         "ZERO-COPY DMABUF+SYNC_FILE VERIFIED (GPU->ANE->GPU byte-exact): \
                          ANE->GPU fenced handoff mean={chain_us:.1} us ({iters} iters)"
@@ -1012,7 +1135,7 @@ mod linux {
                         for _ in 0..iters {
                             run_gpu()?;
                         }
-                        let gpu_s = t_gpu.elapsed().as_secs_f64() / iters.max(1) as f64;
+                        let gpu_s = t_gpu.elapsed().as_secs_f64() / iters as f64;
                         let gpu_us = gpu_s * 1e6;
                         let gpu_tflops = flops / (gpu_s * 1e12);
                         println!(
@@ -1062,6 +1185,7 @@ mod linux {
         device: Option<PathBuf>,
         iters: usize,
     ) -> Result<()> {
+        check_iters(iters)?;
         ensure!(
             m > 0 && in_c > 0 && mid_c > 0 && out_c > 0,
             "subgraph dimensions must be non-zero (m={m}, in_c={in_c}, mid_c={mid_c}, out_c={out_c})"
@@ -1301,12 +1425,7 @@ mod linux {
                 .map(|i| i * (m - 1) / (max_verify_rows - 1).max(1))
                 .collect()
         };
-        let mut max_abs_err = 0.0f64;
-        let mut sum_sq_err = 0.0f64;
-        let mut ref_norm_sq = 0.0f64;
-        let mut got_norm_sq = 0.0f64;
-        let mut dot_prod = 0.0f64;
-        let mut checked = 0usize;
+        let mut parity = Parity::default();
         let mut mid_buf = vec![0.0f64; mid_c];
         for &row in &verify_rows {
             let xr = &x_f32[row * in_c..(row + 1) * in_c];
@@ -1350,20 +1469,12 @@ mod linux {
                     acc += f64::from(f16::from_bits(b[o]).to_f32());
                 }
                 let got = f64::from(f16::from_bits(ane_out_f16[row * out_c + o]).to_f32());
-                let abs_e = (got - acc).abs();
-                max_abs_err = max_abs_err.max(abs_e);
-                sum_sq_err += abs_e * abs_e;
-                ref_norm_sq += acc * acc;
-                got_norm_sq += got * got;
-                dot_prod += acc * got;
-                checked += 1;
+                parity.compare(row, o, acc, got)?;
             }
         }
-        let rmse = (sum_sq_err / checked.max(1) as f64).sqrt();
-        let rel_l2 = (sum_sq_err / ref_norm_sq.max(1e-12)).sqrt();
-        let cosine = dot_prod / (ref_norm_sq.sqrt() * got_norm_sq.sqrt()).max(1e-12);
+        let ParityMetrics { max_abs, rmse, rel_l2, cosine, .. } = parity.finish()?;
         println!(
-            "CPU f64 parity ({}/{} rows x {out_c} cols): max_abs={max_abs_err:.4e}, \
+            "CPU f64 parity ({}/{} rows x {out_c} cols): max_abs={max_abs:.4e}, \
              rmse={rmse:.4e}, rel_l2={rel_l2:.4e}, cos={cosine:.6}",
             verify_rows.len(),
             m
@@ -1384,7 +1495,7 @@ mod linux {
         for _ in 0..iters {
             prog.exec_in_place()?;
         }
-        let ane_s = t_ane.elapsed().as_secs_f64() / iters.max(1) as f64;
+        let ane_s = t_ane.elapsed().as_secs_f64() / iters as f64;
         println!(
             "Fused subgraph ANE in-place ({iters} iters): mean={:.1} us ({:.2} TFLOP/s)",
             ane_s * 1e6,
@@ -1440,7 +1551,7 @@ mod linux {
             for _ in 0..iters {
                 run_fused(&mut fused_lin)?;
             }
-            let fused_us = t_f.elapsed().as_secs_f64() * 1e6 / iters.max(1) as f64;
+            let fused_us = t_f.elapsed().as_secs_f64() * 1e6 / iters as f64;
             println!(
                 "Fused subgraph GPU<->ANE e2e (dmabuf_sync={dmabuf_sync}, {iters} iters): mean={fused_us:.1} us ({:.2} TFLOP/s)",
                 flops / ((fused_us * 1e-6) * 1e12),
@@ -1514,8 +1625,7 @@ mod linux {
                 for _ in 0..iters {
                     run_split(&mut up_lin, &mut down_lin)?;
                 }
-                let split_us =
-                    t_s.elapsed().as_secs_f64() * 1e6 / iters.max(1) as f64;
+                let split_us = t_s.elapsed().as_secs_f64() * 1e6 / iters as f64;
                 println!(
                     "Unfused 2-prog GELU MLP e2e ({iters} iters): mean={split_us:.1} us (fused speedup={:.2}x)",
                     split_us / fused_us.max(1e-6),
