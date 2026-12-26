@@ -11,6 +11,12 @@
 /// draws from the trunk's distribution, but with other proposals a given
 /// seed may draw other tokens.
 pub(crate) const DRAFT_LOW_ROWS: usize = 98_304;
+/// Greedy affine Q8 MTP also skips cold pages in the upper two thirds of
+/// the narrow head. A bit covers 64 adjacent IDs, so the session mask is
+/// just 128 bytes and adjacent subgroups take the same branch.
+pub(crate) const DRAFT_CORE_ROWS: usize = 32_768;
+pub(crate) const DRAFT_MASK_WORDS: usize =
+    (DRAFT_LOW_ROWS - DRAFT_CORE_ROWS) / (64 * 32);
 pub(crate) const DRAFT_SPECIAL_FROM: usize = 248_044;
 pub(crate) const QWEN38_VOCAB: usize = 248_320;
 /// Positions after a fed token outside the narrow head during which drafts
@@ -34,13 +40,21 @@ pub(crate) fn in_narrow_head(token: u32) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DraftVocab {
     last_wide: Option<usize>,
+    last_active: Option<usize>,
+    pub(crate) active: [u32; DRAFT_MASK_WORDS],
 }
 
 impl DraftVocab {
     /// `tokens` fed at positions `pos0..`.
     pub fn note(&mut self, pos0: usize, tokens: &[u32]) {
-        if let Some(i) = tokens.iter().rposition(|&t| !in_narrow_head(t)) {
-            self.last_wide = Some(pos0 + i);
+        for (i, &id) in tokens.iter().enumerate() {
+            if !in_narrow_head(id) {
+                self.last_wide = Some(pos0 + i);
+            } else if (DRAFT_CORE_ROWS..DRAFT_LOW_ROWS).contains(&(id as usize)) {
+                let page = (id as usize - DRAFT_CORE_ROWS) / 64;
+                self.active[page / 32] |= 1 << (page % 32);
+                self.last_active = Some(pos0 + i);
+            }
         }
     }
 
@@ -50,8 +64,14 @@ impl DraftVocab {
     }
 
     /// Kept for a snapshot at `pos`: nothing past it.
-    pub fn at(self, pos: usize) -> Self {
-        Self { last_wide: self.last_wide.filter(|&at| at < pos) }
+    pub fn at(mut self, pos: usize) -> Self {
+        self.last_wide = self.last_wide.filter(|&at| at < pos);
+        // A shorter fork must never inherit activity from the discarded tail.
+        if self.last_active.is_some_and(|at| at >= pos) {
+            self.last_active = None;
+            self.active.fill(0);
+        }
+        self
     }
 
     /// A state read back from the disk tier, whose layout does not carry
@@ -59,6 +79,10 @@ impl DraftVocab {
     /// narrow head (the whole head for the first drafts, never a narrow
     /// head the history would not have allowed).
     pub fn after_disk_restore(pos: usize) -> Self {
-        Self { last_wide: Some(pos.saturating_sub(1)) }
+        Self { last_wide: Some(pos.saturating_sub(1)), ..Self::default() }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/engine/draft_vocab.rs"]
+mod tests;

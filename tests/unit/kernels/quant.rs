@@ -4846,3 +4846,48 @@ fn gemm_quant_i8_g64_dense_timing() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn q8_shortlist_preserves_live_rows_and_clears_previous_pages() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let mut rng = StdRng::seed_from_u64(571);
+    let (n, k) = (2267, 512);
+    let (w, dequant) = random_quant_q8_gs(&ctx, &mut rng, n, k, 64);
+    if !q8_r1_i8_ok(&ctx, &w) {
+        return Ok(());
+    }
+    let x: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[k])?;
+    let cpu = cpu_ref::gemm_nt(&cpu_ref::round_bf16(&x), &dequant, 1, k, n);
+    let full = Tensor::zeros(&ctx, &[n], DType::F32)?;
+    let logits = Tensor::from_f32(&ctx, &vec![f32::NEG_INFINITY; n], &[n])?;
+    let active = Tensor::zeros(&ctx, &[2], DType::U32)?;
+    let (core, low, special) = (64, 2176, 2260);
+    for mask in [[u32::MAX, u32::MAX], [1 | (1 << 31), 0], [0, 1]] {
+        active.write_bytes(bytemuck::cast_slice(&mask))?;
+        let pass = ctx.begin()?;
+        gemv_quant(&ctx, &pass, &w, &tx, &full)?;
+        assert!(gemv_q8_shortlist(
+            &ctx,
+            &pass,
+            &w,
+            &tx,
+            &logits,
+            &active,
+            (core, low, special)
+        )?);
+        pass.commit_wait()?;
+        let all = full.to_f32()?;
+        cpu_ref::assert_close(&all, &cpu, 2e-2, 2e-2);
+        for (i, logit) in logits.to_f32()?.into_iter().enumerate() {
+            let page = i.saturating_sub(core) / 64;
+            let live = i < core
+                || i >= special
+                || (i < low && mask[page / 32] & (1 << (page % 32)) != 0);
+            let want = if live { all[i] } else { f32::NEG_INFINITY };
+            assert_eq!(logit.to_bits(), want.to_bits(), "row {i}");
+        }
+    }
+    Ok(())
+}

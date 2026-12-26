@@ -1063,3 +1063,32 @@ fn spec_controller_plan_into_reuses_buffer_and_handles_plain_step_and_gating_syn
         "expected observe_verify(proposed=0) to drive plain-step probe"
     );
 }
+
+#[test]
+fn wide_copy_retries_a_replacement_only_on_fresh_greedy_agreement() {
+    let mut copy = ContextCopy::with_wide_window(true, true);
+    let src: Vec<_> = (1000..1400).collect();
+    copy.ingest(&src);
+    copy.ingest(&src[..64]);
+    let mut pos = 64;
+    for width in [7, 15] {
+        assert_eq!(copy.propose_suffix(255).unwrap().0.len(), width);
+        copy.ingest(&src[pos..pos + width + 1]);
+        copy.note_outcome_clamped(true, width, width, 0.99, false);
+        pos += width + 1;
+    }
+    let (burst, _) = copy.propose_suffix(255).unwrap();
+    copy.ingest(&burst[..16]);
+    copy.ingest(&[9000]);
+    copy.note_outcome_clamped(true, burst.len(), 16, 0.99, false);
+    let after = &src[pos + 17..];
+    let agree = &after[..2];
+    assert!(!copy.merge_with_alpha(agree, 3, 255, 0.99, false).1);
+    assert!(!copy.merge_with_alpha(&[agree[0], 0], 3, 255, 0.99, true).1);
+    assert_eq!(
+        copy.merge_with_alpha(agree, 3, 19, 0.99, true),
+        (after[..19].to_vec(), true)
+    );
+    copy.note_outcome_clamped(false, 2, 2, 0.99, false);
+    assert!(!copy.merge_with_alpha(agree, 3, 255, 0.99, true).1);
+}

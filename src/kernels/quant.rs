@@ -745,6 +745,67 @@ fn q8_r1_i8_ok(ctx: &MetalContext, w: &QuantWeights) -> bool {
         && w.in_features().is_multiple_of(16)
 }
 
+/// Keep the Q8 dot product and original token indices, skipping weight
+/// reads for cold 64-row pages. The gap between low and special stays at
+/// the negative infinity supplied by the caller.
+#[cfg(target_os = "linux")]
+pub(crate) fn gemv_q8_shortlist(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    x: &Tensor,
+    y: &Tensor,
+    active: &Tensor,
+    (core, low, special): (usize, usize, usize),
+) -> Result<bool> {
+    if !q8_r1_i8_ok(ctx, w) || w.mode() != QuantMode::Affine {
+        return Ok(false);
+    }
+    let (n, k) = check_quant(w)?;
+    ensure!(
+        core <= low
+            && low <= special
+            && special <= n
+            && active.dtype() == DType::U32
+            && active.numel() >= (low - core).div_ceil(64 * 32)
+            && x.dtype() == DType::BF16
+            && x.numel() == k
+            && y.dtype() == DType::F32
+            && y.numel() == n,
+        "invalid draft shortlist layout"
+    );
+    crate::kernels::ensure_disjoint_quant(w, y, "shortlist weight/output")?;
+    crate::kernels::ensure_disjoint(x, y, "shortlist input/output")?;
+    crate::kernels::ensure_disjoint(active, y, "shortlist mask/output")?;
+    let rows = low + (n - special);
+    let sg = q8_r1_sg_for(ctx, rows);
+    let pipeline = ctx.pipeline("gemv_q8_r1_i8_shortlist", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            x.binding(),
+            y.binding(),
+            active.binding(),
+        ],
+        &[
+            &u32_bytes(k),
+            &u32_bytes(w.group_size),
+            &u32_bytes(n),
+            &u32_bytes(core),
+            &u32_bytes(low),
+            &u32_bytes(special),
+        ],
+        Grid::Threadgroups {
+            groups: (rows.div_ceil(sg), 1, 1),
+            threadgroup: (32 * sg, 1, 1),
+        },
+    )?;
+    Ok(true)
+}
+
 /// Whether [`gemv_q8_r1_i8_hc_inject`] can compute `y = w . x` and fuse
 /// `hc_inject_bf16` in place into `hyper[g * n]`.
 #[cfg(target_os = "linux")]

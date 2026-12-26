@@ -1167,6 +1167,8 @@ pub(super) struct SpecScratch {
     pub(super) ple_conv_in: Option<Tensor>,
     pub(super) logits: Tensor,
     pub(super) draft_logits: Option<Tensor>,
+    #[cfg(target_os = "linux")]
+    pub(super) draft_active: Tensor,
     pub(super) draft_probs: Tensor,
     pub(super) prob_sums: Tensor,
     pub(super) verify_tokens: Tensor,
@@ -1303,6 +1305,12 @@ impl SpecScratch {
                 .map(|_| Tensor::zeros(ctx, &[rows, cfg.hc_width()], DType::BF16))
                 .transpose()?,
             logits: Tensor::zeros(ctx, &[rows, cfg.vocab_size], DType::F32)?,
+            #[cfg(target_os = "linux")]
+            draft_active: Tensor::zeros(
+                ctx,
+                &[crate::engine::draft_vocab::DRAFT_MASK_WORDS],
+                DType::U32,
+            )?,
             draft_logits: has_narrow_head(cfg)
                 .then(|| {
                     Tensor::from_f32(
