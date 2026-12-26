@@ -2331,3 +2331,34 @@ fn fp16_projection_group_nano_split_tasks() {
     assert_eq!(compiled.slices.iter().sum::<usize>(), 18432);
     validate_hwx_like_kernel(&compiled.hwx, AneTarget::H17);
 }
+
+#[test]
+fn h17_qwen4_affine_prefill_programs_fit_driver_bounds() {
+    for (k, n) in [(2048, 12288), (2048, 9216), (4096, 2048)] {
+        let w = vec![0x3000u16; k * n];
+        let p = compile_linear_fp16(DRM_ANE_CHIP_H17, 512, k, n, &w, None).unwrap();
+        assert_eq!(p.slices.iter().sum::<usize>(), n);
+        assert!(p.slices.len() <= MAX_SPLIT_TASKS);
+        assert!(p.hwx.len() <= MAX_HWX_BYTES);
+        validate_hwx_like_kernel(&p.hwx, AneTarget::H17);
+        eprintln!(
+            "H17 512 x {k} -> {n}: {} tasks, {} HWX bytes",
+            p.slices.len(),
+            p.hwx.len()
+        );
+    }
+    let w = vec![0x3000u16; 2048 * 512];
+    let fp16 = || WeightMatrix::Fp16 { weights: &w, bias: None };
+    let p =
+        compile_swiglu_ffn(DRM_ANE_CHIP_H17, 1024, 2048, 512, fp16(), fp16(), fp16())
+            .unwrap();
+    assert!(p.task_count <= MAX_SPLIT_TASKS && p.l2_peak_bytes <= L2_CAPACITY_BYTES);
+    validate_hwx_like_kernel(&p.hwx, AneTarget::H17);
+    eprintln!(
+        "H17 shared: {} tasks, {} HWX bytes, {} L2 bytes, {} scratch bytes",
+        p.task_count,
+        p.hwx.len(),
+        p.l2_peak_bytes,
+        p.scratch_bytes
+    );
+}

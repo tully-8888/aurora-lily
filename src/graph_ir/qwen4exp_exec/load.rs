@@ -2772,9 +2772,8 @@ impl Qwen4ExpGraphExec {
     /// [`Loader`] with zero dependency on `Qwen4ExpModel` or
     /// `crate::qwen4exp::weights`.
     ///
-    /// Note: Linux ANE prefill (`Qwen4AnePrefill::maybe_load`) currently
-    /// accepts `&Gguf` only, so directory checkpoints keep `ane_prefill: None`
-    /// until a safetensors ANE loader is added.
+    /// On Linux the optional affine ANE path borrows normalized dense weight
+    /// views after the checkpoint has loaded and before any inference.
     pub(crate) fn load_dir_for_options(
         ctx: &MetalContext,
         dir: &Path,
@@ -2956,6 +2955,7 @@ impl Qwen4ExpGraphExec {
         embed_tokens.expect_features(cfg.vocab_size, h, "embed_tokens")?;
         let lm_head = loader.linear(&[lm_head_name], h)?;
         lm_head.expect_features(cfg.vocab_size, h, "lm_head")?;
+        #[cfg(not(target_os = "linux"))]
         let _ = loop_core;
         let final_mixer = dir_load_hc(
             &loader,
@@ -3288,6 +3288,87 @@ impl Qwen4ExpGraphExec {
         } else {
             spec_max_drafts
         };
+        #[cfg(target_os = "linux")]
+        let ane_prefill = if layout == CheckpointLayout::Omlx
+            && loop_core.is_none()
+            && expert_cache.is_none()
+            && matches!(
+                std::env::var("LILY_ANE_PREFILL").as_deref(),
+                Ok("all:fp16" | "fp16")
+            ) {
+            let load = || -> Result<Option<Qwen4AnePrefill>> {
+                use crate::qwen4exp::ane_prefill::{AffineLayer, affine_ane_budget};
+
+                let checkpoints = options.session_checkpoints.unwrap_or(
+                    crate::serve::CHECKPOINTS_PER_SESSION
+                        + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+                );
+                let mut peak = compute_session_peak(
+                    &cfg,
+                    load_mtp,
+                    kv_format,
+                    context_cap,
+                    checkpoints,
+                )?
+                .max(fit_session);
+                if let Some(df) = &dflash2 {
+                    peak = peak
+                        .saturating_add(df.config.ring_bytes()?)
+                        .saturating_add(df.config.approx_scratch_bytes(prefill_chunk));
+                }
+                let limit =
+                    footprint_target(machine_memory.unwrap_or(0), effective_limit)
+                        .min(cap_limit_to_working_set(u64::MAX, working_set));
+                let budget = affine_ane_budget(
+                    limit,
+                    ctx.current_allocated() as u64,
+                    available_memory().unwrap_or(0),
+                    peak,
+                );
+                ensure!(budget > 0, "no affine ANE memory headroom");
+                let views = layers
+                    .iter()
+                    .map(|layer| {
+                        let (input, rows, output) = match &layer.mixer {
+                            MixerW::Gdn(w) => (
+                                &w.in_proj,
+                                w.in_proj_qkv.out_features()
+                                    + w.in_proj_z.out_features(),
+                                &w.out_proj,
+                            ),
+                            MixerW::Attn(w) => {
+                                (&w.qkv_proj, w.qkv_proj.out_features(), &w.o_proj)
+                            }
+                        };
+                        AffineLayer::new(
+                            input,
+                            rows,
+                            output,
+                            &layer.ffn.shared,
+                            h,
+                            output.in_features(),
+                            cfg.shared_expert_intermediate_size,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Qwen4AnePrefill::maybe_load_affine(ctx, &views, &cfg, budget)
+            };
+            load().unwrap_or_else(|e| {
+                eprintln!(
+                    "qwen4 ane: affine initialization failed ({e:#}), staying on GPU"
+                );
+                None
+            })
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let ane_cache_tag = ane_prefill
+            .as_ref()
+            .map(Qwen4AnePrefill::affine_cache_tag)
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let ane_cache_tag = String::new();
         let mut exec = Self {
             cfg,
             checkpoint_id,
@@ -3304,10 +3385,10 @@ impl Qwen4ExpGraphExec {
             expert_cache,
             vision,
             #[cfg(target_os = "linux")]
-            ane_prefill: None,
+            ane_driver_key: ane_prefill.as_ref().and_then(|_| probe_ane_driver_key()),
             #[cfg(target_os = "linux")]
-            ane_driver_key: None,
-            ane_cache_tag: String::new(),
+            ane_prefill,
+            ane_cache_tag,
             hasher,
             attn_scale,
             gdn_scale,

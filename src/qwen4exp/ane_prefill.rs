@@ -6,7 +6,7 @@
 //! `mmap` in-place fallback under `LILY_ANE_NO_DMABUF=1`):
 //!
 //! 1. **GDN mixer projections** (30 layers): fused `[in_proj_qkv; in_proj_z]`
-//!    (`10240 x 2048`, overlapping GPU `in_proj_a`/`in_proj_b`) and `out_proj`
+//!    (`12288 x 2048`, overlapping GPU `in_proj_a`/`in_proj_b`) and `out_proj`
 //!    (`2048 x 4096`), pre-regrouped to match `gguf.rs`'s tiled value-head
 //!    order.
 //! 2. **Full Attention mixer projections** (10 layers): fused `[q; k; v]`
@@ -19,6 +19,9 @@
 //!    non-matrix-unit GPUs or `moe_grouped_routed_with_steps` on matrix-unit
 //!    GPUs), then joined via [`AneLinear::finish_bf16`] right before
 //!    `qg_moe_combine`.
+
+mod affine;
+pub(crate) use affine::{AffineLayer, affine_ane_budget};
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -173,6 +176,11 @@ pub fn plan_ane_pipeline_step(
     PrefillStepPlan::Pipelined { m_a, m_b }
 }
 
+enum Source<'a> {
+    Gguf(&'a Gguf),
+    Affine(&'a [AffineLayer<'a>]),
+}
+
 struct CompiledLayerHwx {
     il: usize,
     mixer_in: Option<(Vec<u8>, usize, usize)>,
@@ -325,17 +333,47 @@ impl Qwen4AnePrefill {
         max_ane_bytes: Option<u64>,
         loop_core: Option<(usize, usize)>,
     ) -> Result<Option<Self>> {
+        Self::load_source(ctx, Source::Gguf(g), cfg, max_ane_bytes, loop_core)
+    }
+
+    pub(crate) fn maybe_load_affine(
+        ctx: &MetalContext,
+        layers: &[AffineLayer<'_>],
+        cfg: &Qwen4ExpConfig,
+        budget: u64,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            layers.len() == cfg.num_hidden_layers,
+            "affine ANE layer count mismatch"
+        );
+        Self::load_source(ctx, Source::Affine(layers), cfg, Some(budget), None)
+    }
+
+    fn load_source(
+        ctx: &MetalContext,
+        source: Source<'_>,
+        cfg: &Qwen4ExpConfig,
+        max_ane_bytes: Option<u64>,
+        loop_core: Option<(usize, usize)>,
+    ) -> Result<Option<Self>> {
         let n_layer = cfg.num_hidden_layers;
-        // Qwen4's dense mixer and shared-expert weights are high-precision
-        // (Q8_0/Q5_K/Q4_K even in IQ1_M checkpoints): ANE int8 matches GPU
-        // greedy output 100% (top-10 KL ~0.008–0.012), whereas int4 degrades
-        // KL ~13x. Default to int8 unless the user explicitly selects int4 or
-        // fp16/f16.
-        let Some(setup) =
-            PrefillSetup::probe(ctx, "qwen4", AneQuant::Int8, n_layer, max_ane_bytes)
+        let affine = matches!(source, Source::Affine(_));
+        // Preserve the GGUF default. The affine path is explicitly selected
+        // and keeps the dequantized BF16 weights at half precision.
+        let default_quant = if affine { AneQuant::Fp16 } else { AneQuant::Int8 };
+        let Some(mut setup) =
+            PrefillSetup::probe(ctx, "qwen4", default_quant, n_layer, max_ane_bytes)
         else {
             return Ok(None);
         };
+        if affine {
+            // Pinning a layer count must never defeat directory admission.
+            setup.max_ane_bytes = max_ane_bytes;
+            ensure!(
+                setup.quant == AneQuant::Fp16 && setup.dmabuf_sync,
+                "affine prefill requires FP16 and DMA-BUF fence interop"
+            );
+        }
         let dev = &setup.dev;
         let quant = setup.quant;
         let dmabuf_sync = setup.dmabuf_sync;
@@ -361,6 +399,12 @@ impl Qwen4AnePrefill {
             chunk_m,
             max_ane_bytes,
         );
+        if affine {
+            ensure!(
+                affine::valid_width(chunk_m) && affine::valid_width(shared_chunk_m),
+                "unsupported affine ANE widths {chunk_m}/{shared_chunk_m}"
+            );
+        }
         let min_rows =
             setup.min_rows.unwrap_or_else(|| default_min_rows_for(ctx.matrix_units()));
         let env_pipeline = std::env::var("LILY_ANE_PIPELINE").ok();
@@ -446,6 +490,13 @@ impl Qwen4AnePrefill {
                 .par_iter()
                 .copied()
                 .map(|il| {
+                    let g = match &source {
+                        Source::Gguf(g) => *g,
+                        Source::Affine(layers) => return layers[il].compile(
+                            il, chip, enable_mixer.then_some(chunk_m),
+                            enable_shared.then_some(shared_chunk_m),
+                        ),
+                    };
                     let kind = cfg.layer_types[il];
                     let (mixer_in, mixer_out) = if enable_mixer {
                         match kind {
@@ -585,7 +636,9 @@ impl Qwen4AnePrefill {
         let shared_surfaces = mixer_pool.is_ready() || shared_pool.is_ready();
         // 2-microbatch pipelining only pays off when ANE mixer projections are
         // loaded (shared_ffn already overlaps GPU routed MoE within a single chunk).
-        let pipeline_enabled = pipeline_enabled && mixer_loaded_projs > 0;
+        // Only the single-chunk path records DFlash2 taps. Avoid allocating
+        // the second scratch set for directory models.
+        let pipeline_enabled = !affine && pipeline_enabled && mixer_loaded_projs > 0;
         let mode_label = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
         let surf_label = if shared_surfaces { " (shared pool)" } else { "" };
         let pipe_label = if pipeline_enabled {
@@ -625,6 +678,22 @@ impl Qwen4AnePrefill {
             total_resident_bytes: budget.resident_bytes,
             layers,
         }))
+    }
+
+    /// Keep persisted recurrent states separate even on partial admission.
+    pub(crate) fn affine_cache_tag(&self) -> String {
+        let roles: String = (0..self.layers.len())
+            .map(|i| {
+                let mask = u8::from(self.has_mixer_in(i))
+                    | (u8::from(self.has_mixer_out(i)) << 1)
+                    | (u8::from(self.has_shared_ffn(i)) << 2);
+                char::from(b'0' + mask)
+            })
+            .collect();
+        format!(
+            ";affine-ane-f16-v1={}/{}/{}/{roles}",
+            self.chunk_m, self.shared_chunk_m, self.min_rows
+        )
     }
 
     pub fn has_mixer_in(&self, il: usize) -> bool {

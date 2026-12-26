@@ -939,28 +939,8 @@ fn moe_smallm_m16_enabled() -> bool {
     crate::kernels::moe_dispatch::moe_smallm_m16_enabled()
 }
 
-/// The prefill MoE FFN, GPU-resident end to end: router GEMM → per-row
-/// softmax/top-k → then either (grouped route, m > 8) counting sort
-/// (histogram, serial scans, atomic scatter) → GPU-built block map
-/// (sentinel-padded to a readback-free capacity bound) → grouped expert GEMMs
-/// → per-row combine with the gated shared-expert add, or (small-m route, m <= 8,
-/// and chunked slices of <= 8 rows on Linux for m = 9..=16 when
-/// `LILY_MOE_SMALLM_M16` is enabled) the two fused small-batch expert kernels
-/// (gate + up + SwiGLU; down + combine + shared add per row), the batched
-/// shape of the decode gathers. No host round-trip and no per-layer
-/// allocations, so the whole chunk stays in one command buffer.
-/// Returns `true` when `io.hc_inject` was fused directly into `hyper`.
-pub(crate) fn prefill_moe(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    dims: &MoeDims,
-    moe_w: &MoeWeights,
-    io: &PrefillMoeIo<'_>,
-    ms: &PrefillMoeScratch,
-) -> Result<bool> {
-    let m = io.x.shape()[0];
-    let (e, top_k, inter) = (dims.num_experts, dims.top_k, dims.moe_intermediate);
-    let h = dims.hidden;
+fn validate_moe_route(dims: &MoeDims, ms: &PrefillMoeScratch, m: usize) -> Result<()> {
+    let (e, top_k) = (dims.num_experts, dims.top_k);
     let policy = quant::moe_tile_mroute_table();
     // Desync guard, extended to the route: the chunk view and this function
     // must agree on the policy's answer — a mismatch would consume block maps
@@ -984,6 +964,33 @@ pub(crate) fn prefill_moe(
             tile.label(),
         );
     }
+    Ok(())
+}
+
+/// The prefill MoE FFN, GPU-resident end to end: router GEMM → per-row
+/// softmax/top-k → then either (grouped route, m > 8) counting sort
+/// (histogram, serial scans, atomic scatter) → GPU-built block map
+/// (sentinel-padded to a readback-free capacity bound) → grouped expert GEMMs
+/// → per-row combine with the gated shared-expert add, or (small-m route, m <= 8,
+/// and chunked slices of <= 8 rows on Linux for m = 9..=16 when
+/// `LILY_MOE_SMALLM_M16` is enabled) the two fused small-batch expert kernels
+/// (gate + up + SwiGLU; down + combine + shared add per row), the batched
+/// shape of the decode gathers. No host round-trip and no per-layer
+/// allocations, so the whole chunk stays in one command buffer.
+/// Returns `true` when `io.hc_inject` was fused directly into `hyper`.
+pub(crate) fn prefill_moe(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    dims: &MoeDims,
+    moe_w: &MoeWeights,
+    io: &PrefillMoeIo<'_>,
+    ms: &PrefillMoeScratch,
+) -> Result<bool> {
+    let m = io.x.shape()[0];
+    let (top_k, inter) = (dims.top_k, dims.moe_intermediate);
+    let h = dims.hidden;
+    validate_moe_route(dims, ms, m)?;
+    let s_slots = m * top_k;
     // Level structure for a concurrent encoder (serial encoders ignore the
     // barriers): the shared expert depends only on `x`, so its projections
     // are encoded alongside the router and the two chains meet at the final
@@ -1300,6 +1307,30 @@ pub(crate) fn prefill_moe(
         }
     };
 
+    grouped_affine(ctx, pass, dims, moe_w, io, ms, tile, Ok)?;
+    combine_affine(ctx, pass, io, ms, top_k)?;
+    Ok(false)
+}
+
+/// Use exactly the same routing, block maps and GEMMs for GPU and hybrid
+/// prefill. The GPU-only caller borrows its pass and the identity callback
+/// disappears. ANE can submit the current pass at the two stage boundaries
+/// and return the next pass without a host readback.
+#[allow(clippy::too_many_arguments)]
+fn grouped_affine<'a, P: std::borrow::Borrow<ComputePass<'a>>>(
+    ctx: &MetalContext,
+    p: P,
+    dims: &MoeDims,
+    moe_w: &MoeWeights,
+    io: &PrefillMoeIo<'_>,
+    ms: &PrefillMoeScratch,
+    tile: quant::MoeTile,
+    mut advance: impl FnMut(P) -> Result<P>,
+) -> Result<P> {
+    let pass = p.borrow();
+    let (e, top_k, inter) = (dims.num_experts, dims.top_k, dims.moe_intermediate);
+    let h = dims.hidden;
+    let s_slots = io.x.shape()[0] * top_k;
     moe::fill_zero_u32(ctx, pass, &ms.counts)?;
     moe::fill_zero_u32(ctx, pass, &ms.cursors)?;
     pass.level_barrier(&[&ms.counts, &ms.cursors])?;
@@ -1381,8 +1412,11 @@ pub(crate) fn prefill_moe(
     )?;
     pass.level_barrier(&[&ms.gx, &ms.blocks_gu, &ms.blocks_dn])?;
 
+    let p = advance(p)?;
+    let pass = p.borrow();
     let nb_gu = ms.tile_capacity * (inter / 64);
     let nb_dn = ms.tile_capacity * (h / 64);
+    let after_gu;
     #[cfg(target_os = "linux")]
     if use_i8_grouped {
         quant::gemm_quant_grouped_i8_nt(
@@ -1408,6 +1442,8 @@ pub(crate) fn prefill_moe(
             tile,
         )?;
         pass.level_barrier(&[&ms.eg, &ms.eu])?;
+        after_gu = advance(p)?;
+        let pass = after_gu.borrow();
         quant::silu_mul_quant_i8_g32(
             ctx, pass, &ms.eg, &ms.eu, &ms.ea, s_slots, inter,
         )?;
@@ -1424,7 +1460,8 @@ pub(crate) fn prefill_moe(
             tile,
         )?;
     } else {
-        let grouped = |a: &Tensor,
+        let grouped = |pass: &ComputePass<'_>,
+                       a: &Tensor,
                        w: &QuantWeights,
                        c: &Tensor,
                        blocks: &Tensor,
@@ -1451,12 +1488,28 @@ pub(crate) fn prefill_moe(
                 _ => quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile),
             }
         };
-        grouped(&ms.gx, moe_w.expert_gate.affine()?, &ms.eg, &ms.blocks_gu, nb_gu)?;
-        grouped(&ms.gx, moe_w.expert_up.affine()?, &ms.eu, &ms.blocks_gu, nb_gu)?;
+        grouped(
+            pass,
+            &ms.gx,
+            moe_w.expert_gate.affine()?,
+            &ms.eg,
+            &ms.blocks_gu,
+            nb_gu,
+        )?;
+        grouped(pass, &ms.gx, moe_w.expert_up.affine()?, &ms.eu, &ms.blocks_gu, nb_gu)?;
         pass.level_barrier(&[&ms.eg, &ms.eu])?;
+        after_gu = advance(p)?;
+        let pass = after_gu.borrow();
         silu_mul_bf16(ctx, pass, &ms.eg, &ms.eu, &ms.ea)?;
         pass.level_barrier(&[&ms.ea])?;
-        grouped(&ms.ea, moe_w.expert_down.affine()?, &ms.ed, &ms.blocks_dn, nb_dn)?;
+        grouped(
+            pass,
+            &ms.ea,
+            moe_w.expert_down.affine()?,
+            &ms.ed,
+            &ms.blocks_dn,
+            nb_dn,
+        )?;
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1482,6 +1535,8 @@ pub(crate) fn prefill_moe(
             tile,
         )?;
         pass.level_barrier(&[&ms.eg, &ms.eu])?;
+        after_gu = advance(p)?;
+        let pass = after_gu.borrow();
         silu_mul_bf16(ctx, pass, &ms.eg, &ms.eu, &ms.ea)?;
         pass.level_barrier(&[&ms.ea])?;
         quant::gemm_q4_grouped_nt(
@@ -1495,6 +1550,16 @@ pub(crate) fn prefill_moe(
             tile,
         )?;
     }
+    Ok(after_gu)
+}
+
+fn combine_affine(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    io: &PrefillMoeIo<'_>,
+    ms: &PrefillMoeScratch,
+    top_k: usize,
+) -> Result<()> {
     // Both chains are complete: the routed rows are in `ed`, the shared
     // expert in `shared_out`; one pass combines and adds them.
     pass.level_barrier(&[&ms.ed, &ms.shared_out])?;
@@ -1509,7 +1574,7 @@ pub(crate) fn prefill_moe(
         io.out,
         top_k,
     )?;
-    Ok(false)
+    Ok(())
 }
 
 /// With a served expert cache: starts resolving the routed ids in `indices`
@@ -2483,7 +2548,21 @@ fn gguf_prefill_moe(
     Ok(false)
 }
 
-/// GGUF prefill MoE when the shared expert SwiGLU FFN is already running in
+/// Keep small batches, cached experts and extended-width formats on their
+/// usual GPU path. Only the resident 4/8-bit grouped route joins ANE here.
+#[cfg(target_os = "linux")]
+pub(crate) fn shared_ane_supported(w: &MoeWeights, m: usize) -> bool {
+    w.expert_gate.gguf().is_some()
+        || (m > 16
+            && w.slot_of.is_none()
+            && [&w.expert_gate, &w.expert_up, &w.expert_down].iter().all(|w| {
+                w.affine().is_ok_and(|a| {
+                    a.mode() == QuantMode::Affine && matches!(a.bits, 4 | 8)
+                })
+            }))
+}
+
+/// Prefill MoE when the shared expert SwiGLU FFN is already running in
 /// flight on ANE (launched via `Qwen4AnePrefill::kick_shared_ffn`): runs GPU
 /// router + `shared_gate` + `resolve_experts` + routed experts concurrently
 /// with ANE, calls `finish_shared` right before combining to wait on the ANE
@@ -2522,6 +2601,19 @@ pub(crate) fn prefill_moe_ane_shared<'a>(
     pass.level_barrier(&[&ms.router_logits, &ms.shared_gate])?;
     router_select_rows(ctx, &pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
     pass.level_barrier(&[&ms.indices, &ms.scores])?;
+    if moe_w.expert_gate.gguf().is_none() {
+        validate_moe_route(dims, ms, m)?;
+        let quant::MoeRoute::Grouped(tile) = ms.route else {
+            anyhow::bail!("affine ANE shared expert requires grouped routing");
+        };
+        pass = advance_shared(pass, &ms.shared_out)?;
+        pass = grouped_affine(ctx, pass, dims, moe_w, io, ms, tile, |p| {
+            advance_shared(p, &ms.shared_out)
+        })?;
+        pass = finish_shared(pass, &ms.shared_out)?;
+        combine_affine(ctx, &pass, io, ms, k)?;
+        return Ok(pass);
+    }
     if moe_w.slot_of.is_some() {
         resolve_experts(&pass, moe_w, &ms.indices, m * k)?;
     }

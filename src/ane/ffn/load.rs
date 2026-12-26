@@ -26,6 +26,15 @@ pub(crate) struct PrefillSetup {
     pub min_rows: Option<usize>,
 }
 
+fn prefill_device(devs: Vec<AneDeviceInfo>) -> Option<AneDeviceInfo> {
+    devs.into_iter().find(|d| {
+        d.abi_version == DRM_ANE_ABI_V3
+            && d.supports_h16_in_place()
+            && d.wedged != Some(true)
+            && AneTarget::from_chip_family(d.chip_family).is_ok()
+    })
+}
+
 impl PrefillSetup {
     /// Explicit disablement skips probing. Automatic offload requires full
     /// zero-copy interop and a GPU without native matrix units. Explicit ANE
@@ -57,12 +66,7 @@ impl PrefillSetup {
                 return None;
             }
         };
-        let Some(dev) = devs.into_iter().find(|d| {
-            d.abi_version == DRM_ANE_ABI_V3
-                && d.supports_h16_in_place()
-                && d.wedged != Some(true)
-                && AneTarget::from_chip_family(d.chip_family).is_ok()
-        }) else {
+        let Some(dev) = prefill_device(devs) else {
             if env_prefill.is_some() {
                 eprintln!(
                     "{model} ane: no healthy ABI v3 H16/H17 ANE node found; staying on GPU"

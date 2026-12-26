@@ -63,3 +63,28 @@ fn compile_batches_under_a_cap_check_each_layer_against_actual_usage() {
     assert!(capped.fits(44));
     assert!(!capped.fits(45));
 }
+
+#[test]
+fn prefill_skips_absent_wedged_or_incompatible_nodes() {
+    use crate::ane::{AneDeviceInfo, DRM_ANE_ABI_V3, DRM_ANE_CHIP_H17};
+    let good = AneDeviceInfo {
+        path: "synthetic".into(),
+        driver_name: "ane".into(),
+        driver_desc: String::new(),
+        drm_major: 3,
+        drm_minor: 5,
+        abi_version: DRM_ANE_ABI_V3,
+        chip_family: DRM_ANE_CHIP_H17,
+        cap_flags: 0,
+        wedged: Some(false),
+    };
+    assert!(super::prefill_device(vec![]).is_none());
+    let mut nodes = vec![
+        AneDeviceInfo { wedged: Some(true), ..good.clone() },
+        AneDeviceInfo { chip_family: 0, ..good.clone() },
+        AneDeviceInfo { abi_version: 1, ..good.clone() },
+    ];
+    assert!(super::prefill_device(nodes.clone()).is_none());
+    nodes.push(good);
+    assert!(super::prefill_device(nodes).is_some());
+}

@@ -54,6 +54,7 @@ impl Qwen4ExpGraphExec {
         hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
         pass.level_barrier(&[&ps.hyper])?;
 
+        let mut offloaded = 0usize;
         let mut pending_inject = false;
         let num_layers = self.layers.len();
         for (li, (layer, lstate)) in self.layers.iter().zip(&state.layers).enumerate() {
@@ -119,6 +120,7 @@ impl Qwen4ExpGraphExec {
             match (&layer.mixer, lstate) {
                 (MixerW::Gdn(w), LayerState::Gdn { state: gdn_st, conv_windows }) => {
                     if ane.has_mixer_in(li) {
+                        offloaded += 1;
                         let qkv_w = cfg.gdn_conv_channels();
                         let z_w =
                             cfg.linear_num_value_heads * cfg.linear_value_head_dim;
@@ -203,6 +205,7 @@ impl Qwen4ExpGraphExec {
                         None,
                     )?;
                     if ane.has_mixer_out(li) {
+                        offloaded += 1;
                         let gdn_inner =
                             cfg.linear_num_value_heads * cfg.linear_value_head_dim;
                         pass = ane.run_mixer_out(
@@ -249,6 +252,7 @@ impl Qwen4ExpGraphExec {
                     LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
                 ) => {
                     if ane.has_mixer_in(li) {
+                        offloaded += 1;
                         let qg_w = 2 * cfg.num_attention_heads * cfg.head_dim;
                         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
                         pass = ane.run_mixer_in(
@@ -347,6 +351,7 @@ impl Qwen4ExpGraphExec {
                         rope,
                     )?;
                     if ane.has_mixer_out(li) {
+                        offloaded += 1;
                         let attn_hq = cfg.num_attention_heads * cfg.head_dim;
                         pass = ane.run_mixer_out(
                             ctx,
@@ -405,7 +410,10 @@ impl Qwen4ExpGraphExec {
                 dequant: &s.dequant,
                 hc_inject: None,
             };
-            if ane.has_shared_ffn(li) && layer.ffn.expert_gate.gguf().is_some() {
+            if ane.has_shared_ffn(li)
+                && crate::moe_ffn::shared_ane_supported(&layer.ffn, m)
+            {
+                offloaded += 1;
                 let (next_pass, shared_state) = ane.kick_shared_ffn(
                     ctx,
                     pass,
@@ -417,6 +425,8 @@ impl Qwen4ExpGraphExec {
                 )?;
                 let shared_state_cell = std::cell::RefCell::new(shared_state);
                 let ring_cell = std::cell::RefCell::new(&mut ring);
+                let affine = layer.ffn.expert_gate.gguf().is_none();
+                let mut stages = 3;
                 pass = crate::moe_ffn::prefill_moe_ane_shared(
                     ctx,
                     next_pass,
@@ -425,6 +435,15 @@ impl Qwen4ExpGraphExec {
                     &moe_io,
                     &ps.moe,
                     |p, shared_out| {
+                        if affine {
+                            let advance = shared_state_cell.borrow().should_advance_at_stage(
+                                m, ane.shared_chunk_m, stages,
+                            );
+                            stages -= 1;
+                            if !advance {
+                                return Ok(p);
+                            }
+                        }
                         ane.advance_shared_ffn(
                             ctx,
                             p,
@@ -552,6 +571,9 @@ impl Qwen4ExpGraphExec {
         ring.drain()?;
         s.sync.signal_done(&pass)?;
         pass.commit_wait()?;
+        if std::env::var_os("LILY_ANE_PREFILL_TRACE").is_some() {
+            eprintln!("qwen4 ane: completed rows={m} projections={offloaded}");
+        }
         Ok(())
     }
 
