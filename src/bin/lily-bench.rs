@@ -1024,7 +1024,11 @@ fn bench_speculative<M: LanguageModel>(
         "meta": {"engine": "lily", "model_id": M::served_id(&cli.model), "harness": "src/bin/lily-bench.rs", "crate_version": env!("CARGO_PKG_VERSION")},
         "workload": {"prompt_len": cli.prompt_len, "prompt": cli.prompt_text.as_ref().map_or("synthetic".to_string(), |p| p.display().to_string()), "decode_steps": cli.decode_steps, "decode_mode": format!("speculative_{}_drafts", cli.drafts), "sampling": if cli.sample { "server_defaults" } else { "greedy" }, "seed": cli.seed, "kernel_profile_diagnostic": ctx.profiling()},
         "results": {
-            "prefill": {"wall_secs": prefill_secs, "tok_s": cli.prompt_len as f64 / prefill_secs},
+            "prefill": {
+                "wall_secs": prefill_secs,
+                "tok_s": cli.prompt_len as f64 / prefill_secs,
+                "first_token_id": tokens[0],
+            },
             "decode": {
                 "wall_secs": decode_secs,
                 "tokens": generated,

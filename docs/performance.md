@@ -1330,6 +1330,11 @@ that has not been measured.
 
 ### One cell
 
+For single-request parity, compare `results.prefill.first_token_id` as well
+as `results.decode.token_ids` in the benchmark JSON. The decode digest
+excludes the prefill draw in both speculative and autoregressive runs.
+`--tokens-out` records the prompt and all draws together.
+
 `lily-bench` runs the production cadence: a warm-up prompt at the exact
 shape, then a timed prefill and a pipelined decode run with token ids kept on
 the GPU.
