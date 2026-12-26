@@ -3399,6 +3399,8 @@ pub struct MetalContext {
     built: AtomicU64,
     build_nanos: AtomicU64,
     profile: bool,
+    coalesce_levels: bool,
+    pub(crate) compact_draft_sets: bool,
     /// Profile mode: the timestamps around each dispatch ([`ProfileStamps`]).
     stamps: Option<ProfileStamps>,
     /// The trace's timestamps, and the slot of the next command buffer.
@@ -3495,6 +3497,10 @@ impl MetalContext {
             built: AtomicU64::new(0),
             build_nanos: AtomicU64::new(0),
             profile,
+            compact_draft_sets: std::env::var_os("LILY_DFLASH2_COMPACT_SETS")
+                .is_some_and(|v| v == "1"),
+            coalesce_levels: std::env::var_os("LILY_VK_COALESCE_LEVELS")
+                .is_some_and(|v| v == "1"),
             stamps,
             trace_stamps,
             trace_slot: Cell::new(0),
@@ -4372,8 +4378,25 @@ impl Arena {
     }
 }
 
+/// Only coalesce identical global barriers within the same command buffer.
+/// A dispatch or copy changes the count. Ownership transfers and indirect
+/// dependencies use different scopes and invalidate the remembered level.
+#[derive(Default)]
+struct LevelBoundary(Cell<Option<usize>>);
+
+impl LevelBoundary {
+    fn duplicate(&self, dispatches: usize) -> bool {
+        self.0.replace(Some(dispatches)) == Some(dispatches)
+    }
+
+    fn invalidate(&self) {
+        self.0.set(None);
+    }
+}
+
 /// The command buffer being encoded.
 struct OpenSegment {
+    level: LevelBoundary,
     cmd: vk::CommandBuffer,
     dispatches: usize,
     bound: vk::Pipeline,
@@ -4616,6 +4639,7 @@ impl<'a> ComputePass<'a> {
                 }
             }
             *open = Some(OpenSegment {
+                level: LevelBoundary::default(),
                 cmd,
                 dispatches: 0,
                 bound: vk::Pipeline::null(),
@@ -5101,6 +5125,7 @@ impl<'a> ComputePass<'a> {
         );
         let qf = self.ctx.dev.queue_family;
         self.with_cmd(|device, seg, _| {
+            seg.level.invalidate();
             let barriers = [vk::BufferMemoryBarrier::default()
                 .src_access_mask(
                     vk::AccessFlags::SHADER_READ
@@ -5146,6 +5171,7 @@ impl<'a> ComputePass<'a> {
         );
         let qf = self.ctx.dev.queue_family;
         self.with_cmd(|device, seg, _| {
+            seg.level.invalidate();
             let barriers = [vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::empty())
                 .dst_access_mask(
@@ -5193,6 +5219,7 @@ impl<'a> ComputePass<'a> {
             let open = self.open.borrow();
             if let Some(seg) = open.as_ref() {
                 let recording = trace::on().then(Instant::now);
+                seg.level.invalidate();
                 barrier_indirect(
                     &self.ctx.dev.device,
                     seg.cmd,
@@ -5216,6 +5243,9 @@ impl<'a> ComputePass<'a> {
         if self.concurrent && !self.ctx.profile {
             let open = self.open.borrow();
             if let Some(seg) = open.as_ref() {
+                if self.ctx.coalesce_levels && seg.level.duplicate(seg.dispatches) {
+                    return Ok(());
+                }
                 let recording = trace::on().then(Instant::now);
                 barrier(&self.ctx.dev.device, seg.cmd, self.xfer_written.get());
                 self.xfer_written.set(false);

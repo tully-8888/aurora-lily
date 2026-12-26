@@ -141,6 +141,31 @@ embeddings, reusable layer templates (`rms_norm`, `linear`, `fused_linear`,
   parked decode steps, independent per-session KV/state snapshots with exact
   truncation, and disk-tier session persistence.
 
+### Experimental Qwen4 directory prefill on Linux
+
+For resident oMLX Qwen4 checkpoints, `LILY_ANE_PREFILL=all:fp16` requests
+the dense GDN and attention projections plus the shared SwiGLU expert.
+`LILY_ANE_PREFILL=fp16` selects the shared expert alone. The default keeps
+all work on Borealis. The loader borrows normalized Q4/Q8 views, rounds the
+affine weights to BF16 as in the staged GEMM and compiles FP16 programs.
+Routed experts and the scalar shared gate remain on the GPU. ANE accumulation
+and nonlinearities can change logits. Compare outputs before using this path.
+
+The directory path requires ABI v3 DMA-BUF and sync-file interop. Unsupported
+weights, absent devices or insufficient memory leave work on Borealis.
+`LILY_ANE_PREFILL_LAYERS` limits compilation within the memory budget.
+Mixer and shared widths (`LILY_ANE_PREFILL_M`, `LILY_ANE_PREFILL_SHARED_M`)
+must be multiples of 32 from 32 to 2048. The single-chunk path retains
+DFlash2 taps and avoids a second microbatch scratch allocation.
+`LILY_ANE_PREFILL_TRACE=1` logs completed chunks after their fences drain.
+
+For a separate dispatch experiment, `LILY_VK_COALESCE_LEVELS=1` omits
+repeated global compute barriers in a concurrent command buffer when no
+work or ownership operation intervenes. Serial dispatch ordering is unchanged.
+`LILY_DFLASH2_COMPACT_SETS=1` sends compatible single-part draft projections
+directly to the same GEMV kernel without allocating per-output views or groups.
+Mixed and multipart sets continue through the general dispatcher.
+
 ### From load to execution
 
 `engine::memory` reads host, Vulkan and driver limits. The loader chooses

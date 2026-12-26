@@ -419,3 +419,19 @@ fn spirv_needs_matrix16_distinguishes_8x8_and_16x16_kernels() {
     assert!(!spirv_needs_matrix16(&words("gemm_bf16_nt_scalar")));
     assert!(spirv_needs_matrix16(&words("gemm_bf16_nt_nax")));
 }
+
+#[test]
+fn level_barriers_coalesce_only_without_intervening_work() {
+    let level = LevelBoundary::default();
+    assert!(!level.duplicate(0));
+    assert!(level.duplicate(0));
+    // Both dispatch and copy increment the command-buffer dispatch count.
+    assert!(!level.duplicate(1));
+    assert!(!level.duplicate(2));
+    assert!(level.duplicate(2));
+    // Foreign ownership changes and indirect barriers do not increment it.
+    level.invalidate();
+    assert!(!level.duplicate(2));
+    assert!(level.duplicate(2));
+    assert!(!LevelBoundary::default().duplicate(2));
+}

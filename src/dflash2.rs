@@ -968,25 +968,66 @@ pub(crate) fn quantize_bf16_to_q4_k(
     out
 }
 
-/// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
-fn dflash2_project_sets(
+/// Keep a long prompt's last rows on the same GEMM route as the full
+/// chunks. A 1..=16 row tail would use GEMV and a different reduction
+/// order, changing the draft ring at 257, 513, ... rows. Move one 64-row
+/// tile from the penultimate chunk without growing scratch or launch count.
+fn materialize_chunk_rows(remaining: usize, cap: usize) -> usize {
+    let tail = remaining.saturating_sub(cap);
+    if cap >= 128 && (1..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT).contains(&tail)
+    {
+        cap - 64
+    } else {
+        remaining.min(cap)
+    }
+}
+
+/// Draft sets have one to three outputs. Borrow whole output tensors for
+/// single-part projections instead of building part views and grouping
+/// vectors for every layer of every speculative turn.
+fn draft_parts<'a, const N: usize>(
+    sets: &[(&'a LinearWeights, &'a Tensor); N],
+) -> Option<[(&'a QWeight, &'a Tensor); N]> {
+    let (w, y) = *sets.first()?;
+    let mut parts = [(w.gguf()?.parts.first()?, y); N];
+    for (dst, &(w, y)) in parts.iter_mut().zip(sets) {
+        let [part] = w.gguf()?.parts.as_slice() else { return None };
+        *dst = (part, y);
+    }
+    Some(parts)
+}
+
+fn dflash2_project_sets<const N: usize>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     a: &Tensor,
-    sets: &[(&LinearWeights, &Tensor)],
+    sets: &[(&LinearWeights, &Tensor); N],
     dequant: &Tensor,
 ) -> Result<()> {
-    let single = sets
-        .iter()
-        .map(|&(w, y)| match w.gguf()?.parts.as_slice() {
-            [part] => Some((part, y)),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>();
-    if let Some(single) = single
-        && kd::draft_gemm_sets(ctx, pass, a, &single, a.shape()[0])?
-    {
-        return Ok(());
+    #[cfg(target_os = "linux")]
+    use crate::kernels::qwen_gguf;
+    let m = a.shape()[0];
+    if let Some(single) = draft_parts(sets) {
+        if kd::draft_gemm_sets(ctx, pass, a, &single, m)? {
+            return Ok(());
+        }
+        // This is exactly one group in gguf_gemv_sets, with each output's
+        // natural row stride. Mixed types still need the general grouping.
+        #[cfg(target_os = "linux")]
+        let first = single[0].0;
+        #[cfg(target_os = "linux")]
+        if ctx.compact_draft_sets
+            && N <= 4
+            && m <= qwen_gguf::GEMV_MAX_ROWS_CMAT
+            && single.iter().all(|(w, _)| {
+                w.ty == first.ty
+                    && w.cols == first.cols
+                    && (m <= qwen_gguf::GEMV_MAX_ROWS
+                        || qwen_gguf::gemv_supports_part(ctx, w, a, m))
+            })
+        {
+            return qwen_gguf::gemv_sets(ctx, pass, a, &single, m, first.cols, None);
+        }
     }
     if !gguf_project_sets(ctx, pass, a, sets)? {
         for &(w, out) in sets {
@@ -1384,8 +1425,10 @@ impl DFlash2Weights {
                 );
             };
             let (state, base_pos, delta) = at(0)?;
-            for chunk_off in (0..max_rows).step_by(sc.mat_cap) {
-                let chunk_rows = (max_rows - chunk_off).min(sc.mat_cap);
+            ensure!(sc.mat_cap > 0, "empty materialization scratch");
+            let mut chunk_off = 0;
+            while chunk_off < max_rows {
+                let chunk_rows = materialize_chunk_rows(max_rows - chunk_off, sc.mat_cap);
                 let chunk_valid = total_valid.saturating_sub(chunk_off).min(chunk_rows);
                 if chunk_valid == 0 {
                     break;
@@ -1403,6 +1446,7 @@ impl DFlash2Weights {
                     |_| Ok((state, base_pos + chunk_off, delta)),
                     dequant,
                 )?;
+                chunk_off += chunk_rows;
             }
             return Ok(());
         }

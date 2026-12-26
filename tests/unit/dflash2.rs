@@ -929,3 +929,59 @@ fn materialize_runs_chunked_matches_unchunked_across_boundaries() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn draft_single_part_sets_match_general_grouping() -> Result<()> {
+    let mut ctx = MetalContext::new()?;
+    ctx.compact_draft_sets = true;
+    let (m, k) = (4, 256);
+    let x = Tensor::from_f32_as_bf16(&ctx, &vec![0.5; m * k], &[m, k])?;
+    let matrix = |n: usize, value: f32| -> Result<LinearWeights> {
+        let w = vec![bf16::from_f32(value); n * k];
+        let q8 = quantize_bf16_to_q8_0(bytemuck::cast_slice(&w), n, k);
+        let part = QWeight::from_bytes(&ctx, &q8, GgmlType::Q8_0, k, n)?;
+        Ok(LinearWeights::Gguf(GgufLinear { parts: vec![part] }))
+    };
+    let (a, b) = (matrix(128, 0.125)?, matrix(64, -0.25)?);
+    let output = |n| Tensor::zeros(&ctx, &[m, n], DType::BF16);
+    let (ya, yb, ra, rb) = (output(128)?, output(64)?, output(128)?, output(64)?);
+    let scratch = output(1)?;
+    let pass = ctx.begin_concurrent()?;
+    dflash2_project_sets(&ctx, &pass, &x, &[(&a, &ya), (&b, &yb)], &scratch)?;
+    assert!(gguf_project_sets(&ctx, &pass, &x, &[(&a, &ra), (&b, &rb)])?);
+    pass.commit_wait()?;
+    assert_eq!(ya.contents(), ra.contents());
+    assert_eq!(yb.contents(), rb.contents());
+    assert_eq!(ya.to_f32()?, vec![16.0; m * 128]);
+    assert_eq!(yb.to_f32()?, vec![-32.0; m * 64]);
+    let stack = LinearWeights::Gguf(GgufLinear {
+        parts: vec![
+            a.gguf().unwrap().parts[0].clone(),
+            b.gguf().unwrap().parts[0].clone(),
+        ],
+    });
+    assert!(draft_parts(&[(&stack, &ya)]).is_none());
+    Ok(())
+}
+
+#[test]
+fn materialize_chunk_plan_preserves_gemm_and_scratch_bounds() {
+    for cap in [128, 256, 512] {
+        for total in cap + 1..=4 * cap + 17 {
+            let mut remaining = total;
+            let mut chunks = 0;
+            while remaining != 0 {
+                let rows = materialize_chunk_rows(remaining, cap);
+                assert!(rows > crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT);
+                assert!(rows <= remaining && rows <= cap);
+                remaining -= rows;
+                chunks += 1;
+            }
+            assert_eq!(chunks, total.div_ceil(cap));
+        }
+    }
+    assert_eq!(materialize_chunk_rows(257, 256), 192);
+    assert_eq!(materialize_chunk_rows(513, 256), 256);
+    assert_eq!(materialize_chunk_rows(8, 256), 8);
+}
