@@ -721,6 +721,7 @@ impl Qwen4ExpGraphExec {
         sp: &SpecScratch,
         s: &Qwen4ExpGraphScratch,
         wide: bool,
+        shortlist: bool,
         gate_step: Option<usize>,
     ) -> Result<Tensor> {
         let vocab = self.cfg.vocab_size;
@@ -840,6 +841,27 @@ impl Qwen4ExpGraphExec {
             pass.level_barrier(&[&logits])?;
             return logits.view(0, &[vocab]);
         };
+        #[cfg(target_os = "linux")]
+        if shortlist
+            && gate_step.is_none()
+            && let LinearWeights::Affine(q) = head
+            && crate::kernels::quant::gemv_q8_shortlist(
+                ctx,
+                pass,
+                q,
+                x,
+                out,
+                &sp.draft_active,
+                (
+                    crate::engine::draft_vocab::DRAFT_CORE_ROWS,
+                    DRAFT_LOW_ROWS,
+                    DRAFT_SPECIAL_FROM,
+                ),
+            )?
+        {
+            pass.level_barrier(&[out])?;
+            return Ok(out.clone());
+        }
         let low = head_rows(head, 0, DRAFT_LOW_ROWS)?;
         let special = head_rows(head, DRAFT_SPECIAL_FROM, vocab - DRAFT_SPECIAL_FROM)?;
         let low_out = out.view(0, &[1, DRAFT_LOW_ROWS])?;
@@ -1644,6 +1666,12 @@ impl Qwen4ExpGraphExec {
         let mst =
             state.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no draft head state"))?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let shortlist = !crate::kernels::sample::samples(params);
+        #[cfg(target_os = "linux")]
+        if shortlist {
+            sp.draft_active
+                .write_bytes(bytemuck::cast_slice(&state.draft_vocab.active))?;
+        }
         let capacity = s
             .prefill
             .as_ref()
@@ -1816,6 +1844,7 @@ impl Qwen4ExpGraphExec {
                         sp,
                         s,
                         self.draft_wide(state),
+                        shortlist,
                         None,
                     )?;
                     let out0 = sp.draft_tokens.view(0, &[1])?;
@@ -1861,6 +1890,7 @@ impl Qwen4ExpGraphExec {
                         sp,
                         s,
                         self.draft_wide(state),
+                        shortlist,
                         None,
                     )?;
                     let out1 = sp.draft_tokens.view(1, &[1])?;
@@ -1934,6 +1964,7 @@ impl Qwen4ExpGraphExec {
                             sp,
                             s,
                             self.draft_wide(state),
+                            shortlist,
                             None,
                         )?;
                         let out = sp.draft_tokens.view(i, &[1])?;
@@ -1976,6 +2007,7 @@ impl Qwen4ExpGraphExec {
                         sp,
                         s,
                         self.draft_wide(state),
+                        shortlist,
                         (gated && i >= 2).then_some(i),
                     )?;
                     let out = sp.draft_tokens.view(i, &[1])?;
@@ -2040,6 +2072,12 @@ impl Qwen4ExpGraphExec {
         let mst =
             state.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no draft head state"))?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let shortlist = !crate::kernels::sample::samples(params);
+        #[cfg(target_os = "linux")]
+        if shortlist {
+            sp.draft_active
+                .write_bytes(bytemuck::cast_slice(&state.draft_vocab.active))?;
+        }
         let capacity = s
             .prefill
             .as_ref()
@@ -2098,6 +2136,7 @@ impl Qwen4ExpGraphExec {
                         sp,
                         s,
                         self.draft_wide(state),
+                        shortlist,
                         (gated && i >= 2).then_some(i),
                     )?;
                     let out = sp.draft_tokens.view(i, &[1])?;

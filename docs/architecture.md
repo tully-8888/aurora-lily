@@ -355,7 +355,16 @@ disjoint RNG domains.
   up to 255 tokens per step via prefill-path burst verification on Qwen4
   (keeping decode-precision `gdn_verify_conv_gated_decode_packed` with
   deferred state commit). Exiting a verbatim streak hands straight back to
-  DFlash2 via `SpecController` (`ContextCopy::exited_verbatim_streak`).
+  the neural drafter via `SpecController`. After a wide copy accepts at
+  least 15 tokens and then breaks, two greedy neural proposals matching
+  the source after a single substitution allow one retry of up to 63
+  tokens. The target verifies the entire retry.
+- **Greedy MTP vocabulary on affine Q8 heads:** The Vulkan one-row
+  shader reads the first 32,768 rows, special tokens, and 64-row pages
+  seen in this session up to row 98,303. Cold rows are masked with
+  negative infinity. Recent tokens outside the narrow vocabulary still
+  trigger the full head, as does `LILY_DRAFT_HEAD=full`. The target head
+  and sampled draft distributions are unchanged.
 - **Idle MTP weight skip:** `spec::control::decide_mtp_load` skips loading
   unused MTP head weights when `--mtp-drafts 0` or when `--dflash2` supersedes
   MTP without hybrid fallback.

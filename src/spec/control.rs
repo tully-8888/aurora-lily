@@ -1240,6 +1240,9 @@ pub struct ContextCopy {
     buckets3: HashMap<u64, Vec<u32>>,
     /// Active continuation cursor (0-based end index of the matched occurrence).
     cursor_end: Option<usize>,
+    /// First source token after a possible one-token replacement. Valid only
+    /// until the next verify outcome, including across a fresh neural draft.
+    resume_from: Option<usize>,
     /// End index from the most recent `propose_suffix` call.
     last_proposed_end: Cell<Option<usize>>,
     /// Consecutive full-copy acceptances driving the escalating wide ladder.
@@ -1327,6 +1330,7 @@ impl ContextCopy {
                 table3: Vec::new(),
                 buckets3: HashMap::new(),
                 cursor_end: None,
+                resume_from: None,
                 last_proposed_end: Cell::new(None),
                 whole_copies: 0,
                 prev_full_copy: false,
@@ -1359,6 +1363,7 @@ impl ContextCopy {
             table3: Vec::new(),
             buckets3: HashMap::with_capacity(4096),
             cursor_end: None,
+            resume_from: None,
             last_proposed_end: Cell::new(None),
             whole_copies: 0,
             prev_full_copy: false,
@@ -1411,6 +1416,7 @@ impl ContextCopy {
             self.table3.fill([0, 0]);
             self.table4.fill([0, 0]);
             self.buckets3.clear();
+            self.resume_from = None;
             self.cursor_end = None;
             self.last_proposed_end.set(None);
             start = 0;
@@ -1748,6 +1754,25 @@ impl ContextCopy {
         if self.propose_suffix_into(wide_limit, out).is_some() {
             return true;
         }
+        // A fresh greedy draft agreeing with the text after the replacement
+        // lets us resume without waiting for another 12-token suffix. Bound
+        // the first retry to one intermediate burst. The target still checks
+        // every token, including the two that suggested this alignment.
+        if allow_short_greedy
+            && wide_limit > MAX_COPY
+            && mtp_capped.len() >= 2
+            && let Some(start) = self.resume_from
+            && let Some(rest) = self.history.get(start..)
+            && rest.starts_with(&mtp_capped[..2])
+        {
+            let take = rest.len().min(wide_limit).min(self.max_copy_cap).min(63);
+            if take > mtp_capped.len() {
+                self.last_proposed_end.set(Some(start - 1));
+                out.clear();
+                out.extend_from_slice(&rest[..take]);
+                return true;
+            }
+        }
         // Seamless ContextCopy -> DFlash2/MTP handoff (oMLX #6876): when a
         // wide verbatim copy streak just exited while neural drafting was
         // suppressed (`mtp_capped.is_empty()`), return empty proposals instead
@@ -1824,6 +1849,7 @@ impl ContextCopy {
         if !self.enabled {
             return;
         }
+        self.resume_from = None;
         let last_end = self.last_proposed_end.take();
         let was_verbatim_streak = self.in_verbatim_streak();
         self.exited_verbatim_streak = false;
@@ -1877,6 +1903,14 @@ impl ContextCopy {
                 }
             } else {
                 self.miss_streak = 0;
+                // A long accepted prefix can end at a single changed token.
+                // Its acceptance fraction penalizes a wider window even when
+                // copying saved many steps. Give the next draft one chance
+                // to confirm the old alignment before backing off.
+                if was_verbatim_streak && accepted >= MAX_COPY && !clamped {
+                    self.resume_from = last_end.map(|end| end + accepted + 2);
+                    return;
+                }
                 if self.copy_steps >= 3
                     && !self.prev_full_copy
                     && mtp_alpha > 0.0
