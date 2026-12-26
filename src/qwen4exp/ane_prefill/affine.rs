@@ -118,6 +118,39 @@ impl<'a> Matrix<'a> {
     }
 }
 
+/// MemAvailable describes the host. A cgroup can run out of memory while
+/// the host still has room for every program. Check every visible v2 limit
+/// after the weights are resident, before allocating optional ANE buffers.
+/// Count charged file cache conservatively since imported pages can be pinned.
+pub(crate) fn affine_available_memory(host: u64) -> u64 {
+    let Ok(membership) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return host;
+    };
+    cgroup_headroom(&membership, |path| std::fs::read_to_string(path).ok())
+        .map_or(host, |free| host.min(free))
+}
+
+fn cgroup_headroom(
+    membership: &str,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<u64> {
+    use std::path::{Component, Path};
+
+    let relative = membership.lines().find_map(|s| s.strip_prefix("0::/"))?;
+    let path = Path::new(relative);
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    path.ancestors()
+        .filter_map(|ancestor| {
+            let dir = Path::new("/sys/fs/cgroup").join(ancestor);
+            let max = read(&dir.join("memory.max"))?.trim().parse::<u64>().ok()?;
+            let current = read(&dir.join("memory.current"))?.trim().parse().ok()?;
+            Some(max.saturating_sub(current))
+        })
+        .min()
+}
+
 /// Keep the directory planner's 5 GiB scratch reserve and an additional
 /// 512 MiB for one layer of transient compiler buffers. Available memory
 /// already excludes the model's committed allocations.

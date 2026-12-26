@@ -3297,7 +3297,9 @@ impl Qwen4ExpGraphExec {
                 Ok("all:fp16" | "fp16")
             ) {
             let load = || -> Result<Option<Qwen4AnePrefill>> {
-                use crate::qwen4exp::ane_prefill::{AffineLayer, affine_ane_budget};
+                use crate::qwen4exp::ane_prefill::{
+                    AffineLayer, affine_ane_budget, affine_available_memory,
+                };
 
                 let checkpoints = options.session_checkpoints.unwrap_or(
                     crate::serve::CHECKPOINTS_PER_SESSION
@@ -3322,7 +3324,7 @@ impl Qwen4ExpGraphExec {
                 let budget = affine_ane_budget(
                     limit,
                     ctx.current_allocated() as u64,
-                    available_memory().unwrap_or(0),
+                    affine_available_memory(available_memory().unwrap_or(0)),
                     peak,
                 );
                 ensure!(budget > 0, "no affine ANE memory headroom");

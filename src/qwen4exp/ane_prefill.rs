@@ -21,7 +21,7 @@
 //!    `qg_moe_combine`.
 
 mod affine;
-pub(crate) use affine::{AffineLayer, affine_ane_budget};
+pub(crate) use affine::{AffineLayer, affine_ane_budget, affine_available_memory};
 
 use std::cell::RefCell;
 use std::time::Instant;

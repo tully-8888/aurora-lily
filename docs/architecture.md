@@ -154,6 +154,9 @@ and nonlinearities can change logits. Compare outputs before using this path.
 The directory path requires ABI v3 DMA-BUF and sync-file interop. Unsupported
 weights, absent devices or insufficient memory leave work on Borealis.
 `LILY_ANE_PREFILL_LAYERS` limits compilation within the memory budget.
+The loader also checks visible cgroup v2 memory limits after the weights
+load. It counts charged file cache against the limit because imported pages
+can remain pinned. This can leave optional offload disabled in a tight scope.
 Mixer and shared widths (`LILY_ANE_PREFILL_M`, `LILY_ANE_PREFILL_SHARED_M`)
 must be multiples of 32 from 32 to 2048. The single-chunk path retains
 DFlash2 taps and avoids a second microbatch scratch allocation.

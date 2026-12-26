@@ -90,6 +90,25 @@ fn malformed_layouts_overflow_and_memory_pressure_decline_offload() {
 }
 
 #[test]
+fn affine_headroom_observes_parent_and_exhausted_cgroups() {
+    let read = |path: &std::path::Path| {
+        let value = match path.to_str()? {
+            "/sys/fs/cgroup/job/memory.max" => "1024\n",
+            "/sys/fs/cgroup/job/memory.current" => "960\n",
+            "/sys/fs/cgroup/job/child/memory.max" => "max\n",
+            "/sys/fs/cgroup/job/full/memory.max" => "256",
+            "/sys/fs/cgroup/job/full/memory.current" => "257",
+            _ => return None,
+        };
+        Some(value.to_owned())
+    };
+    assert_eq!(cgroup_headroom("0::/job/child\n", read), Some(64));
+    assert_eq!(cgroup_headroom("0::/job/full\n", read), Some(0));
+    assert_eq!(cgroup_headroom("0::/other\n", read), None);
+    assert_eq!(cgroup_headroom("0::/../job\n", read), None);
+}
+
+#[test]
 fn h17_affine_surface_tail_and_channel_stride() -> Result<()> {
     for rows in [1, 31, 32, 33, 511, 512] {
         let channels = 64;
