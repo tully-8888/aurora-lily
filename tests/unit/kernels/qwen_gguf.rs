@@ -7593,6 +7593,28 @@ fn q6_k_g16_decode_and_grouped_verify_moe_match_cpu_and_m1() {
         single_bytes.extend_from_slice(out.raw_bytes());
     }
 
+    // Mixed Q4_K/Q6_K experts use the ungrouped wide down kernel. Exercise
+    // both a full pair and the unpaired last slot against decoded CPU weights.
+    let m = max_m;
+    let slots = 3;
+    let (a, act) = bf16_input(&ctx, &mut rng, m * slots * ff);
+    let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+    run(&ctx, |p| {
+        moe_down(&ctx, p, &wd, ff, h, &act, &tsel_all, &tsc_all, None, &out, m, slots)
+            .unwrap();
+    });
+    let mut expected = vec![0.0; m * h];
+    for (i, dst) in expected.iter_mut().enumerate() {
+        for slot in 0..slots {
+            let at = i / h * slots + slot;
+            let w = (sel_all[at] as usize * h + i % h) * ff;
+            *dst += sc_all[at]
+                * round_bf16(dot(&cd[w..w + ff], &a[at * ff..(at + 1) * ff]));
+        }
+        *dst = round_bf16(*dst);
+    }
+    assert_close(&out.to_f32().unwrap(), &expected, 5e-2, 2e-2);
+
     // 2. Grouped verify Q6_K matches m = 1 across m = 2, 4, 6, 8 (bit-exact when enabled).
     if use_verify_grouped_moe_for(&ctx, GgmlType::Q6K, GgmlType::Q6K, 2) {
         let scratch = MoeGroupScratch::new(&ctx, max_m * used, experts, ff, h).unwrap();
@@ -10184,15 +10206,16 @@ fn moe_grouped_i8_q8_0_and_q4_k_match_cpu() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(9502);
-    for (gu_ty, dn_ty) in [
-        (GgmlType::Q8_0, GgmlType::Q8_0),
-        (GgmlType::Q4K, GgmlType::Q4K),
-        (GgmlType::Q4K, GgmlType::Q8_0),
-        (GgmlType::Q5K, GgmlType::Q5K),
-        (GgmlType::Q5K, GgmlType::Q4K),
+    for (gu_ty, dn_ty, m) in [
+        (GgmlType::Q8_0, GgmlType::Q8_0, 35usize),
+        (GgmlType::Q4K, GgmlType::Q4K, 35),
+        (GgmlType::Q4K, GgmlType::Q8_0, 35),
+        (GgmlType::Q5K, GgmlType::Q5K, 35),
+        (GgmlType::Q5K, GgmlType::Q4K, 35),
+        // Exactly 16 routed pairs per expert selects the compact Q4_K tile.
+        (GgmlType::Q4K, GgmlType::Q4K, 32),
     ] {
-        let (m, used, experts, ff, hidden) =
-            (35usize, 2usize, 4usize, 256usize, 256usize);
+        let (used, experts, ff, hidden) = (2usize, 4usize, 256usize, 256usize);
         let pairs = m * used;
         let (mut x_cpu, _) = bf16_input(&ctx, &mut rng, m * hidden);
         x_cpu[0] = f32::NAN;
@@ -11752,11 +11775,11 @@ fn g16_gemv_q8_0_r4_i8_matches_cpu_and_is_row0_invariant() {
 }
 
 /// CPU parity and strict `m = 1..=4` bitwise row invariance for
-/// `qg_g16_gemv_q8_0_r4_i8_hc_inject_m1..m4` (routed by `gemv_q8_0_hc_inject`
+/// `qg_g16_gemv_q8_0_r1_i8_hc_inject_m1..m4` (routed by `gemv_q8_0_hc_inject`
 /// when `rows >= 1024`).
 #[cfg(target_os = "linux")]
 #[test]
-fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
+fn g16_gemv_q8_0_r1_i8_hc_inject_matches_unfused_and_is_row_invariant() {
     let ctx = ctx();
     if !ctx.shader_int8() {
         return;
@@ -11818,7 +11841,7 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
             assert_eq!(
                 &fused_bytes[r * row_bytes..(r + 1) * row_bytes],
                 want_row.as_slice(),
-                "r4_i8_hc_inject m={m} row={r} not bit-exact with m=1"
+                "r1_i8_hc_inject m={m} row={r} not bit-exact with m=1"
             );
         }
         if !cmat_q8_0_auto_allowed(m) {
@@ -11843,7 +11866,7 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
             assert_eq!(
                 fused_bytes,
                 t_hyper_ref.raw_bytes(),
-                "r4_i8_hc_inject m={m} != unfused r4_i8 + hc_inject_bf16"
+                "r1_i8_hc_inject m={m} != unfused r4_i8 + hc_inject_bf16"
             );
         }
         let mut cpu_ref = Vec::with_capacity(m * g * h);

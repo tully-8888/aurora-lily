@@ -2305,7 +2305,7 @@ pub fn moe_down_slotted(
         && !old_moe()
         && down.ty == GgmlType::Q6K
     {
-        ("qg_g16_moe_down2_q6_k", true, 8, 256, false)
+        ("qg_g16_moe_down2_q6_k", false, 8, 256, false)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -2520,7 +2520,7 @@ pub fn moe_down_hc_inject(
             &inv_g.to_le_bytes(),
         ],
         Grid::Threadgroups {
-            groups: (hidden.div_ceil(8), 1, 1),
+            groups: (hidden.div_ceil(8), m, 1),
             threadgroup: (256, 1, 1),
         },
     )
@@ -6085,8 +6085,15 @@ pub fn moe_grouped_i8(
 
     let (x_buf, x_off) = x_i8_scratch.binding();
     let x_i8 = (x_buf, x_off);
+    // At low occupancy most experts have only one live 16-row subgroup.
+    // Two subgroups can stage both Q4_K nibbles from the same packed loads.
+    let compact = gate.ty == GgmlType::Q4K
+        && down.ty == GgmlType::Q4K
+        && pairs <= experts.saturating_mul(16);
+    let tile_rows = if compact { 32 } else { 64 };
+    let threads = 2 * tile_rows;
     let max_tiles = dispatch_moe_group(
-        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, 64, 1024, true,
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,
     )?;
     let q_grid = Grid::Threadgroups {
         groups: ((gate.cols / 32).div_ceil(16), m.min(32_768), m.div_ceil(32_768)),
@@ -6148,7 +6155,7 @@ pub fn moe_grouped_i8(
         ],
         Grid::Threadgroups {
             groups: (ff / 32, max_tiles, 1),
-            threadgroup: (128, 1, 1),
+            threadgroup: (threads, 1, 1),
         },
     )?;
     pass.memory_barrier()?;
@@ -6179,7 +6186,7 @@ pub fn moe_grouped_i8(
         ],
         Grid::Threadgroups {
             groups: (hidden / 64, max_tiles, 1),
-            threadgroup: (128, 1, 1),
+            threadgroup: (threads, 1, 1),
         },
     )?;
     pass.memory_barrier()?;
@@ -6756,15 +6763,15 @@ pub fn gemv_q8_0_hc_inject(
         "qg_g16_gemv_q8_0_hc_inject_m7",
         "qg_g16_gemv_q8_0_hc_inject_m8",
     ];
-    const R4_NAMES: [&str; 4] = [
-        "qg_g16_gemv_q8_0_r4_i8_hc_inject_m1",
-        "qg_g16_gemv_q8_0_r4_i8_hc_inject_m2",
-        "qg_g16_gemv_q8_0_r4_i8_hc_inject_m3",
-        "qg_g16_gemv_q8_0_r4_i8_hc_inject_m4",
+    const R1_NAMES: [&str; 4] = [
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m1",
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m2",
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m3",
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m4",
     ];
     let (name, tg_x, rows_per_tg) =
         if m <= 4 && n >= 1024 && ctx.shader_int8() && k.is_multiple_of(32) {
-            (R4_NAMES[m - 1], 64, 8)
+            (R1_NAMES[m - 1], 128, 4)
         } else if n <= 1024 {
             (NAMES[m - 1], 64, 4)
         } else if m <= 4 {

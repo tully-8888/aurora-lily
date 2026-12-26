@@ -239,7 +239,10 @@ shared vec2 qgm_sb[2u * 2u * 64u];
 // Two 32-element blocks x 64 weight rows x float(d) = 1 KB total.
 shared float qgm_sc[2u * 2u * 64u];
 #endif
-#ifdef QGM_GATE_UP
+#if defined(QGM_GATE_UP) && defined(QGM_Q4_K) && !defined(QGM_OUT_G16)
+#define QGM_DIRECT_G32
+#include "mat_int8_act.glsl"
+#elif defined(QGM_GATE_UP)
 // Parked F32 SiLU(gate) * up for in-threadgroup MAT_I8_{G32,G16} quantization (8 KB).
 shared float qgm_act[64][32];
 #endif
@@ -365,17 +368,22 @@ void qgm_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
     const u16vec4 qv1 = QgmU16x4RO(wr1 + sb_off + q_off).v[0];
     const u16vec4 qv2 = QgmU16x4RO(wr2 + sb_off + q_off).v[0];
     const u16vec4 qv3 = QgmU16x4RO(wr3 + sb_off + q_off).v[0];
-    const uint sh = 4u * h32;
+    // Each byte holds the same column in two consecutive 32-wide groups.
+    // With two subgroups, unpack both halves and stage their scales together.
+    const bool paired = gl_WorkGroupSize.x == 64u;
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-        const uint p0 = ((uint(qv0[i]) >> sh) & 0x0fu)
-                      | (((uint(qv1[i]) >> sh) & 0x0fu) << 8u)
-                      | (((uint(qv2[i]) >> sh) & 0x0fu) << 16u)
-                      | (((uint(qv3[i]) >> sh) & 0x0fu) << 24u);
-        const uint p1 = ((uint(qv0[i]) >> (sh + 8u)) & 0x0fu)
-                      | (((uint(qv1[i]) >> (sh + 8u)) & 0x0fu) << 8u)
-                      | (((uint(qv2[i]) >> (sh + 8u)) & 0x0fu) << 16u)
-                      | (((uint(qv3[i]) >> (sh + 8u)) & 0x0fu) << 24u);
-        qgm_tile[at + 16u * i] = uvec2(p0, p1);
+        const uint p0 = pack32(u8vec4(qv0[i], qv1[i], qv2[i], qv3[i]));
+        const uint p1 = pack32(u8vec4(qv0[i] >> 8u, qv1[i] >> 8u, qv2[i] >> 8u, qv3[i] >> 8u));
+        const uvec2 packed = uvec2(p0, p1);
+        qgm_tile[at + 16u * i] = (packed >> (4u * h32)) & 0x0f0f0f0fu;
+        if (paired) qgm_tile[at + 16u * i + 256u] = (packed >> 4u) & 0x0f0f0f0fu;
+    }
+    if (paired && k_in_blk == 8u) {
+        const uint base = sc_at + 64u + 4u * quad;
+        qgm_sb[base + 0u] = qgm_q4k_factors(wr0 + sb_off, j + 1u);
+        qgm_sb[base + 1u] = qgm_q4k_factors(wr1 + sb_off, j + 1u);
+        qgm_sb[base + 2u] = qgm_q4k_factors(wr2 + sb_off, j + 1u);
+        qgm_sb[base + 3u] = qgm_q4k_factors(wr3 + sb_off, j + 1u);
     }
 #endif
     if (k_in_blk == 0u) {
@@ -416,12 +424,12 @@ void qgm_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
 // gate_up ABI:
 //   Buffers: 0 x_i8, 1 gate_w, 2 act_i8, 3 pairs, 4 tiles, 5 tile_count, 6 up_w
 //   Params:  7 ff, 8 K, 9 row_bytes, 10 used, 11 x_rows, 12 pairs_cap
-//   Grid:    (ff / 32, max_tiles, 1), threadgroup (128, 1, 1)
+//   Grid:    (ff / 32, max_tiles, 1), 128 threads or 64 for compact Q4_K.
 //
 // down ABI:
 //   Buffers: 0 act_i8, 1 down_w, 2 out_bf16, 3 pairs, 4 tiles, 5 tile_count
 //   Params:  6 hidden, 7 K, 8 row_bytes, 9 pairs_cap
-//   Grid:    (hidden / 64, max_tiles, 1), threadgroup (128, 1, 1)
+//   Grid:    (hidden / 64, max_tiles, 1), same group size as gate/up.
 void main() {
     if (gl_WorkGroupID.y >= U32RO(arg(5)).v[0]) return;
 #ifdef QGM_GATE_UP
@@ -676,7 +684,26 @@ void main() {
         }
     }
 
-#ifdef QGM_GATE_UP
+#ifdef QGM_DIRECT_G32
+    // Each four-lane group already owns a complete 32-column row. Keep the
+    // F32 SwiGLU in registers and skip the shared tile and its final barrier.
+    if (!working) return;
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        const uint r = row0 + lane_row + h;
+        const uint p_out = h == 0u ? p0 : p1;
+        vec4 v0, v1;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint e = 4u * h + j;
+            const float g0 = acc0[e], g1 = acc1[e];
+            v0[j] = (g0 / (1.0 + exp(-g0))) * acc2[e];
+            v1[j] = (g1 / (1.0 + exp(-g1))) * acc3[e];
+        }
+        const uint64_t aq_row = arg(2) + uint64_t(p_out) * N;
+        const uint64_t meta_row = arg(2) + uint64_t(pairs_cap) * N + uint64_t(p_out) * (N / 4u);
+        qgu_quant_store_g32(v0, i8a_f32x4_not_finite(v0), v1, i8a_f32x4_not_finite(v1),
+                            r < rows, lane, aq_row, meta_row, gl_WorkGroupID.x);
+    }
+#elif defined(QGM_GATE_UP)
     // Fuse F32 SiLU(gate) * up and quantize the 32-column output group
     // in-threadgroup directly into sc.act (MAT_I8_G32 or MAT_I8_G16).
     if (working) {
@@ -700,7 +727,7 @@ void main() {
     const uint r_in_sg = lane >> 3u;
     const uint g32_out = gl_WorkGroupID.x;
     const uint out_groups = N >> 5u;
-    for (uint r_base = sg * 4u; r_base < rows; r_base += 16u) {
+    for (uint r_base = sg * 4u; r_base < rows; r_base += 4u * gl_NumSubgroups) {
         const uint r = r_base + r_in_sg;
         const bool live = r < rows;
         vec4 v = vec4(0.0);

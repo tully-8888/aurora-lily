@@ -1647,6 +1647,28 @@ void main() {
     if (r >= H) return;
     const uint tasks = F / GLM53_TASK;
     precise float combined = 0.0;
+#ifdef KERNEL_qg_moe_down_q6_k
+    // A 512-wide row has only 16 tasks. Load two slots per subgroup but
+    // preserve the generic dot, reduction inputs and slot accumulation order.
+    if (tasks == 16u) {
+        const uint lane = gl_SubgroupInvocationID;
+        const uint t = lane & 15u;
+        for (uint s = 0u; s < used; s += 2u) {
+            const uint base = i * used + s;
+            const uint slot = base + min(lane >> 4u, used - 1u - s);
+            const uint e = min(U32(arg(2)).v[slot], arg_u32(12) - 1u);
+            const uint64_t row = arg(0) + (uint64_t(e) * H + r) * row_bytes;
+            vec4 xv[8];
+            qg_load_x(arg(1) + 2u * uint64_t(slot) * F, t, xv);
+            const float dot0 = qg_dot_q6k_task(row, t, xv);
+            const float dot1 = subgroupShuffleXor(dot0, 16u);
+            const float v0 = subgroupAdd(lane < 16u ? dot0 : 0.0);
+            const float v1 = subgroupAdd(lane < 16u ? dot1 : 0.0);
+            combined += F32(arg(3)).v[base] * qg_round_bf16(v0);
+            if (s + 1u < used) combined += F32(arg(3)).v[base + 1u] * qg_round_bf16(v1);
+        }
+    } else
+#endif
     for (uint s = 0u; s < used; s++) {
         const uint slot = i * used + s;
         const uint e = min(U32(arg(2)).v[slot], arg_u32(12) - 1u);
