@@ -726,7 +726,7 @@ fn g16_gemv_mixed_q8_bf16_name(
     if !shader_int8 || !k.is_multiple_of(32) {
         return None;
     }
-    let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
+    let (rows, tg) = if m <= 4 { (4, 128) } else { (8, 256) };
     NAMES.get(m.checked_sub(1)?).copied().map(|n| (n, rows, tg))
 }
 
@@ -748,7 +748,7 @@ fn g16_gemv_mixed_q8_f32_name(
     if !shader_int8 || !k.is_multiple_of(32) {
         return None;
     }
-    let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
+    let (rows, tg) = if m <= 4 { (4, 128) } else { (8, 256) };
     NAMES.get(m.checked_sub(1)?).copied().map(|n| (n, rows, tg))
 }
 
@@ -1057,26 +1057,12 @@ pub fn gemv_sets_groups_x(
     } else {
         None
     };
-    let (rows_per_tg, bf_rows_per_tg) = match g16_sel {
-        Some((_, r, tg)) => (r, tg / 32),
-        None => {
-            let r = if split > 1 { 32 / width } else { 8 * (32 / width) };
-            (r, r)
-        }
+    let rows_per_tg = match g16_sel {
+        Some((_, r, _)) => r,
+        None if split > 1 => 32 / width,
+        None => 8 * (32 / width),
     };
-    Ok(sets
-        .iter()
-        .map(|(w, _)| {
-            let rpt = if (mixed_q8_bf16 && w.ty == GgmlType::Bf16)
-                || (mixed_q8_f32 && w.ty == GgmlType::F32)
-            {
-                bf_rows_per_tg
-            } else {
-                rows_per_tg
-            };
-            w.rows.div_ceil(rpt)
-        })
-        .sum())
+    Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum())
 }
 
 /// [`gemv_sets`] dispatched via a GPU indirect command buffer.
@@ -1613,7 +1599,6 @@ fn gemv_sets_inner(
         !mixed_q8 || g16_name.is_some(),
         "mixed Q8_0/BF16/F32 GEMV sets require the G16 Q8_0 kernel"
     );
-    let bf_rows_per_tg = tg_threads / 32;
     let mut groups = 0;
     let mut bf_mask = 0usize;
     for (s, &(w, y)) in sets.iter().enumerate() {
@@ -1632,10 +1617,8 @@ fn gemv_sets_inner(
             || (mixed_q8_f32 && w.ty == GgmlType::F32)
         {
             bf_mask |= 1 << (8 + s);
-            groups += w.rows.div_ceil(bf_rows_per_tg);
-        } else {
-            groups += w.rows.div_ceil(rows_per_tg);
         }
+        groups += w.rows.div_ceil(rows_per_tg);
     }
     let mut bindings = vec![x.binding()];
     for s in 0..4 {

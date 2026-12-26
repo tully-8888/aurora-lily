@@ -1003,28 +1003,19 @@ void main() {
     const uint x_row_stride = arg_u32(18);
     const uint y_stride_param = arg_u32(19);
     const uint bf_mask = arg_u32(20);
-    const uint rows_per_tg = (QG16_Q8_M <= 4u) ? 8u : 16u;
 #ifdef QG16_Q8_MIXED
-#if defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m1) || \
-    defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m2) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m3) || \
-    defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m4) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m1) || \
-    defined(KERNEL_qg_g16_gemv_q8_f32_i8_m2) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m3) || \
-    defined(KERNEL_qg_g16_gemv_q8_f32_i8_m4)
-    const uint bf_rows_per_tg = 4u;
+    // Match the standalone R1/R2/R4 Q8_0 dot. Accumulating alternate
+    // 16-block halves into the same lane can round differently in BF16.
+    const uint lanes_per_row = 32u;
 #else
-    const uint bf_rows_per_tg = 8u;
+    const uint lanes_per_row = 16u;
 #endif
-#endif
+    const uint rows_per_tg = gl_NumSubgroups * (32u / lanes_per_row);
     uint tg = gl_WorkGroupID.x;
     uint set = 0u;
     uint N = arg_u32(14);
     [[unroll]] for (uint s = 0u; s < 3u; s++) {
-#ifdef QG16_Q8_MIXED
-        const uint rpt = (((bf_mask >> (8u + s)) & 1u) != 0u) ? bf_rows_per_tg : rows_per_tg;
-        const uint tgs = (N + rpt - 1u) / rpt;
-#else
         const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
-#endif
         if (set == s && tg >= tgs) {
             tg -= tgs;
             set = s + 1u;
@@ -1040,7 +1031,7 @@ void main() {
     const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
 #ifdef QG16_Q8_MIXED
     if (((bf_mask >> (8u + set)) & 1u) != 0u) {
-        const uint n = tg * bf_rows_per_tg + gl_SubgroupID;
+        const uint n = tg * rows_per_tg + gl_SubgroupID;
         if (n >= N) return;
         const uint64_t w_row = W + uint64_t(n) * uint64_t(row_bytes);
         float acc_bf[QG16_Q8_M];
@@ -1073,16 +1064,16 @@ void main() {
         return;
     }
 #endif
-    const uint grp = lane >> 4u;
-    const uint l = lane & 15u;
+    const uint grp = lane / lanes_per_row;
+    const uint l = lane % lanes_per_row;
     const uint tasks = K >> 5u;
-    const uint n0 = (tg * ((QG16_Q8_M <= 4u) ? 4u : 8u) + gl_SubgroupID) * 2u;
+    const uint n0 = tg * rows_per_tg + gl_SubgroupID * (32u / lanes_per_row);
     if (n0 >= N) return;
     const uint n = n0 + grp;
     const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
     float acc[QG16_Q8_M];
     [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) acc[i] = 0.0;
-    for (uint t0 = 0u; t0 < tasks; t0 += 16u) {
+    for (uint t0 = 0u; t0 < tasks; t0 += lanes_per_row) {
         const uint t = t0 + l;
         if (t < tasks) {
             const uint64_t b = w_row + uint64_t(t) * 34u;
@@ -1132,7 +1123,7 @@ void main() {
         }
     }
     [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) {
-        const float out_v = qg16_reduce16(acc[i]);
+        const float out_v = lanes_per_row == 32u ? qg16_reduce32(acc[i]) : qg16_reduce16(acc[i]);
         if (l == 0u && n < N) {
             const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
             if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v);
