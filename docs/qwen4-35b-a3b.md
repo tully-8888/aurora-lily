@@ -474,6 +474,30 @@ and 8K (`8daa7959039b70fa`) speculative digests match `06ed2e2` bit-for-bit
 across `d=3..7`, and `lily-probe --follow` matches **17/17** greedy tokens with
 `max |Δlogit| = 0.000000` and `mean top-10 KL = 0.000e+00`.
 
+## Performance (M5 Pro, 64 GB, oMLX oQ4e)
+
+The short last tile of each expert (16 rows or fewer) runs a direct 16-row
+path in the grouped 4-bit INT8 GEMM instead of the staged 32-row one, with
+the same output bytes. Measured on 2026-12-26 with `lily-bench` on
+`Qwen4-35B-A3B` oQ4e with DFlash2, the engram table resident
+(`--ngram-preload`), 256 tokens, before and after on interleaved runs:
+
+| Prompt | Prefill tok/s | Decode tok/s (`--drafts 7`) |
+| --- | --- | --- |
+| synthetic 128p | 1342 -> 1411 | 228.9 -> 227.1 |
+| code 128p | 1244 -> 1320 | 169.4 -> 169.0 |
+| Rust source 1024p | 2190 -> 2263 | 139.9 -> 139.7 |
+| prose 1024p | 2214 -> 2283 | 103.1 -> 103.4 |
+| synthetic 4096p (one run each) | 2524 -> 2595 | 225.5 -> 225.7 |
+
+Token ids are the same before and after. Verify widths of 5 rows and up use
+the matrix units and narrower ones do not, so on near ties the tokens depend
+on the draft depth and the draft gate. With one kernel family for all widths
+(`LILY_SKINNY_CMAT=0`) the output did not depend on them on the prompts
+tried. There, gates with a lower marginal cost ran 5% faster on the code
+prompt and between 2% slower and 1% faster on the two 1024-token ones, so
+the default gate stays.
+
 ## Verification
 
 Verified live end-to-end across all four Unsloth tiers on Linux Vulkan (RADV,

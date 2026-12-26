@@ -425,7 +425,7 @@ fn gemm_q4_grouped_i8_matches_cpu() {
     let mut rng = StdRng::seed_from_u64(37);
     for (k, n_per) in [(64, 64), (2048, 64), (512, 128)] {
         for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
-            let counts = [0usize, 3, 32, 33, 72];
+            let counts = [0usize, 3, 16, 17, 32, 33, 72];
             let e = counts.len();
             let s: usize = counts.iter().sum();
             let a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
@@ -474,6 +474,33 @@ fn gemm_q4_grouped_i8_matches_cpu() {
             )
             .expect("i8 grouped gemm");
             pass.commit_wait().expect("commit");
+
+            if tile == MoeTile::T32Sg4 {
+                // Both kernels can consume the 32-row block map when each
+                // block ends at its own boundary. Compare the direct and
+                // staged paths on the same codes, including the 16/17 edge.
+                for block in blocks.chunks_exact_mut(4) {
+                    block[3] = block[3].min(block[0] + 32);
+                }
+                tblocks.write_bytes(bytemuck::cast_slice(&blocks)).expect("blocks");
+                let staged =
+                    Tensor::zeros(&ctx, &[s, n_per], DType::BF16).expect("ref");
+                let pass = ctx.begin().expect("pass");
+                gemm_q4_grouped_i8_nt(
+                    &ctx,
+                    &pass,
+                    &ta_i8,
+                    s,
+                    &w,
+                    &staged,
+                    &tblocks,
+                    blocks.len() / 4,
+                    MoeTile::T64Sg4,
+                )
+                .expect("staged reference");
+                pass.commit_wait().expect("commit");
+                assert_eq!(tc.contents(), staged.contents());
+            }
 
             // Verify the GPU quantizer's packed MAT_I8_G32 codes and (sx, xsum)
             // metadata against the CPU reference (exact off .5 ties, +/-1 max on

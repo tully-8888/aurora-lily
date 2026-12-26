@@ -314,10 +314,11 @@ uvec4 qgi_load_w(U32RO code, uint c, uint words) {
 
 void qgi_store_w(uvec4 word, uint quad, uint k_base, uint tile_at) {
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-        uvec4 q0 = (word >> (8u * i)) & 0xFu;
-        uvec4 q1 = (word >> (8u * i + 4u)) & 0xFu;
-        uint p0 = q0.x | (q0.y << 8u) | (q0.z << 16u) | (q0.w << 24u);
-        uint p1 = q1.x | (q1.y << 8u) | (q1.z << 16u) | (q1.w << 24u);
+        // Transpose the four bytes once, then split each byte's two
+        // nibbles in parallel. Each result still holds one code per row.
+        uint bytes = pack32(u8vec4(word >> (8u * i)));
+        uint p0 = bytes & 0x0f0f0f0fu;
+        uint p1 = (bytes >> 4u) & 0x0f0f0f0fu;
         uint k_pair = k_base + i;
         uint swz = quad ^ ((k_pair << 1u) & 15u);
         qgi_tile[tile_at + (k_pair << 4u) + swz] = uvec2(p0, p1);
@@ -389,6 +390,76 @@ void main() {
     uint k_swz = (lr2 << 1u) & 15u;
     uint lane_k = lr2 << 4u;
     uint pair_idx = 2u * mat_a_odd() + mat_a_half();
+
+#if QGI_BITS == 4 && defined(QGI_T32)
+    // Short expert tails have a single 16-row strip. Each subgroup owns
+    // 16 output columns, so no weight tile needs to cross subgroups.
+    // The block map and row count are uniform across the workgroup.
+    // Return together before any of the staged path's barriers.
+    if (rows <= 16u) {
+        uint col = 16u * sg + lane_col;
+        uint a0 = min(lane_row, rows - 1u);
+        uint a1 = min(lane_row + 1u, rows - 1u);
+        uint a0_base = a0 * K8 + pair_idx;
+        uint a1_base = a1 * K8 + pair_idx;
+        uint s_base = (b_row0 + col) * groups;
+        U32RO w = U32RO(codes);
+        // B holds adjacent K values for four consecutive columns. The
+        // lane's pair is one byte of a Q4 word, with the second MMA
+        // reading the corresponding byte 16 values (two words) later.
+        uint w_base = col * words + (lr2 >> 2u);
+        uint shift = (lr2 & 3u) * 8u;
+        MatC acc = MatC(0.0);
+        for (uint g = 0u; g < groups; ++g) {
+            vec4 sw, bw;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                sw[j] = float(scales.v[s_base + j * groups + g]);
+                bw[j] = float(biases.v[s_base + j * groups + g]);
+            }
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                uint g32 = 2u * g + h;
+                uvec2 va0 = aq.v[a0_base + g32 * 4u];
+                uvec2 va1 = aq.v[a1_base + g32 * 4u];
+                vec2 meta0 = uintBitsToFloat(am.v[a0 * K32 + g32]);
+                vec2 meta1 = uintBitsToFloat(am.v[a1 * K32 + g32]);
+                MatA_i8 ma0, ma1;
+                MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
+                MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
+                MatB_u8 mb0, mb1;
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    uint i = w_base + j * words + g32 * 4u;
+                    uint q0 = w.v[i] >> shift;
+                    uint q1 = w.v[i + 2u] >> shift;
+                    mb0[j] = uint8_t(q0 & 15u);
+                    mb0[4u + j] = uint8_t((q0 >> 4u) & 15u);
+                    mb1[j] = uint8_t(q1 & 15u);
+                    mb1[4u + j] = uint8_t((q1 >> 4u) & 15u);
+                }
+                MatC_i32 dot0 = coopMatMulAdd(ma0, mb0, MatC_i32(0));
+                MatC_i32 dot1 = coopMatMulAdd(ma1, mb1, dot0);
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    acc[j] = fma(meta0.x, fma(sw[j], float(dot1[j]), bw[j] * meta0.y), acc[j]);
+                    acc[4u + j] = fma(meta1.x, fma(sw[j], float(dot1[4u + j]), bw[j] * meta1.y), acc[4u + j]);
+                }
+            }
+        }
+        uint64_t dst = c + uint64_t(m0) * (2u * N);
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            uint row = lane_row + h;
+            if (row < rows) {
+                uint at = row * N + n0 + col;
+                vec4 v = vec4(acc[4u * h], acc[4u * h + 1u],
+                              acc[4u * h + 2u], acc[4u * h + 3u]);
+                if ((dst & 3u) == 0u) {
+                    MAT_STORE_HALF(dst, at, v);
+                } else {
+                    MAT_STORE_HALF_UNALIGNED(dst, at, v);
+                }
+            }
+        }
+        return;
+    }
+#endif
 
 #ifdef QGI_T32
     // 2 M x 2 N subgroup split so all 4 subgroups compute (4 active SGs for
