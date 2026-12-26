@@ -87,9 +87,10 @@ fn split_unit_and_channels_alignment() {
         split_channels(17408, SplitPolicy::Explicit(0.4), 512, None, None),
         (14 * 512, 20 * 512)
     );
+    // Without a calibration model, 84% of 34 units rounds to 29.
     assert_eq!(
         split_channels(17408, SplitPolicy::Auto, 512, None, None),
-        (17 * 512, 17 * 512)
+        (29 * 512, 5 * 512)
     );
     // Tiny un-splittable ff falls back cleanly to full ANE.
     assert_eq!(
