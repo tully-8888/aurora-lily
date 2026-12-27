@@ -6,6 +6,7 @@
 // dispatches with NAX cooperative-matrix tiles that keep bit-exact row
 // invariance across M = 1..=16 and full FP32 scale precision on Q8_0 weights:
 //
+//   - qg_cmat_hc_down_silu_q8_0_n16_sk32: 16 rows/WG, SK=32 (1024 threads/WG), exact-F32 Q8_0
 //   - qg_cmat_hc_down_silu_q8_0_n8_sk32: 8 rows/WG, SK=32 (1024 threads/WG), exact-F32 Q8_0
 //   - qg_cmat_hc_down_silu_q8_0_n8_sk16: 8 rows/WG, SK=16 (512 threads/WG), exact-F32 Q8_0
 //   - qg_cmat_hc_down_silu_bf16_n8_sk16: 8 rows/WG, SK=16 (512 threads/WG), MAT_K64 BF16
@@ -106,7 +107,11 @@ float cmathc_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 // Params:  5 K, 6 R, 7 NI, 8 M, 9 down_rb, 10 inj_rb, 11 inv_g.
 // Grid:    (ceil(R / HC_DOWN_N) + ceil(NI / HC_DOWN_N), 1, 1), 32 * HC_DOWN_SK threads/WG.
 // ============================================================================
-#if defined(KERNEL_qg_cmat_hc_down_silu_q8_0_n8_sk32)
+#if defined(KERNEL_qg_cmat_hc_down_silu_q8_0_n16_sk32)
+#define HC_DOWN_N 16u
+#define HC_DOWN_SK 32u
+#define HC_DOWN_Q8 1
+#elif defined(KERNEL_qg_cmat_hc_down_silu_q8_0_n8_sk32)
 #define HC_DOWN_N 8u
 #define HC_DOWN_SK 32u
 #define HC_DOWN_Q8 1
@@ -121,10 +126,10 @@ float cmathc_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 #endif
 
 #ifdef HC_DOWN_N
-// Vectorized split-K reduction storage: 16 rows x 2 vec4 cols (8 floats/row)
-// padded to 33 vec4s per subgroup so consecutive s strides by 132 floats
-// (avoiding power-of-2 shared-memory bank conflicts on reduction reads).
-shared vec4 hc_down_red[HC_DOWN_SK][33];
+// Pad n8 to avoid bank conflicts. The full n16 tile needs all 32 KiB
+// (32 splits x 16 rows x 4 vec4s), so it cannot afford a padding slot.
+const uint C4 = HC_DOWN_N / 4u;
+shared vec4 hc_down_red[HC_DOWN_SK][16u * C4 + (HC_DOWN_N == 8u ? 1u : 0u)];
 
 void main() {
     const uint K = arg_u32_ro(5);
@@ -237,18 +242,18 @@ void main() {
     if (lane_col < HC_DOWN_N) {
         const uint c4 = lane_col >> 2u;
         if (lane_row < M) {
-            hc_down_red[sg][(lane_row << 1u) | c4] = vec4(acc[0], acc[1], acc[2], acc[3]);
+            hc_down_red[sg][lane_row * C4 + c4] = vec4(acc[0], acc[1], acc[2], acc[3]);
         }
         if (lane_row + 1u < M) {
-            hc_down_red[sg][((lane_row + 1u) << 1u) | c4] = vec4(acc[4], acc[5], acc[6], acc[7]);
+            hc_down_red[sg][(lane_row + 1u) * C4 + c4] = vec4(acc[4], acc[5], acc[6], acc[7]);
         }
     }
     barrier();
-    const uint total_c4 = M * (HC_DOWN_N >> 2u);
+    const uint total_c4 = M * C4;
     const uint64_t OUT_addr = is_inj ? arg(4) : arg(3);
     for (uint idx = gl_LocalInvocationIndex; idx < total_c4; idx += HC_DOWN_SK * 32u) {
-        const uint row = idx >> 1u;
-        const uint c4 = idx & 1u;
+        const uint row = idx / C4;
+        const uint c4 = idx % C4;
         const uint col = col0 + (c4 << 2u);
         if (col < N) {
             vec4 sum = vec4(0.0);

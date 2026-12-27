@@ -9429,8 +9429,7 @@ fn qg_cmat_hc_matches_cpu_and_is_row_invariant_m1_to_m16() {
             }
         }
 
-        // Verify strict bit-for-bit row invariance across m = 2..=16.
-        for m in [2usize, 3, 4, 5, 7, 8, 9, 12, 16] {
+        for m in 2..=GEMV_MAX_ROWS_CMAT {
             let hyper_m = hyper_all.view(0, &[m, wide]).unwrap();
             let out_hn = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
             let out_act = Tensor::zeros(&ctx, &[m, case.r], DType::BF16).unwrap();
@@ -9487,91 +9486,60 @@ fn qg_cmat_hc_matches_cpu_and_is_row_invariant_m1_to_m16() {
         }
     }
 
-    // Verify sk16 and sk32 Q8_0 down kernels both match CPU parity (and sk16
-    // runs cleanly even when the default mode picks sk32).
+    // Exercise partial final tiles and odd output strides independently of
+    // automatic selection. Only changing the tile width must be bit-exact.
     if ctx.max_workgroup_invocations() >= 1024 {
-        let (h, g, r, ni, m) = (128usize, 4usize, 64usize, 4usize, 8usize);
-        let wide = g * h;
-        let inv_g = 1.0f32 / g as f32;
-        let raw_down = random_blocks(&mut rng, GgmlType::Q8_0, r * wide);
-        let raw_inj = random_blocks(&mut rng, GgmlType::Q8_0, ni * wide);
-        let w_down =
-            QWeight::from_bytes(&ctx, &raw_down, GgmlType::Q8_0, wide, r).unwrap();
-        let w_inj =
-            QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Q8_0, wide, ni).unwrap();
-        let (_, hn) = bf16_input(&ctx, &mut rng, m * wide);
-        let act_sk16 = Tensor::zeros(&ctx, &[m, r], DType::BF16).unwrap();
-        let inj_sk16 = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
-        let act_sk32 = Tensor::zeros(&ctx, &[m, r], DType::BF16).unwrap();
-        let inj_sk32 = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
-        let p_sk16 = ctx
-            .pipeline("qg_cmat_hc_down_silu_q8_0_n8_sk16", SOURCE, MslVersion::V3_1)
-            .unwrap();
-        let p_sk32 = ctx
-            .pipeline("qg_cmat_hc_down_silu_q8_0_n8_sk32", SOURCE, MslVersion::V3_1)
-            .unwrap();
-        run(&ctx, |p| {
-            p.dispatch_at(
-                &p_sk16,
-                &[
-                    hn.binding(),
-                    w_down.t.binding(),
-                    w_inj.t.binding(),
-                    act_sk16.binding(),
-                    inj_sk16.binding(),
-                ],
-                &[
-                    &u32_bytes(wide),
-                    &u32_bytes(r),
-                    &u32_bytes(ni),
-                    &u32_bytes(m),
-                    &u32_bytes(w_down.row_bytes),
-                    &u32_bytes(w_inj.row_bytes),
-                    &inv_g.to_ne_bytes(),
-                ],
-                Grid::Threadgroups {
-                    groups: (r.div_ceil(8) + ni.div_ceil(8), 1, 1),
-                    threadgroup: (512, 1, 1),
-                },
-            )
-            .unwrap();
-            p.dispatch_at(
-                &p_sk32,
-                &[
-                    hn.binding(),
-                    w_down.t.binding(),
-                    w_inj.t.binding(),
-                    act_sk32.binding(),
-                    inj_sk32.binding(),
-                ],
-                &[
-                    &u32_bytes(wide),
-                    &u32_bytes(r),
-                    &u32_bytes(ni),
-                    &u32_bytes(m),
-                    &u32_bytes(w_down.row_bytes),
-                    &u32_bytes(w_inj.row_bytes),
-                    &inv_g.to_ne_bytes(),
-                ],
-                Grid::Threadgroups {
-                    groups: (r.div_ceil(8) + ni.div_ceil(8), 1, 1),
-                    threadgroup: (1024, 1, 1),
-                },
-            )
-            .unwrap();
-        });
-        assert_close(
-            &act_sk16.to_f32().unwrap(),
-            &act_sk32.to_f32().unwrap(),
-            2e-2,
-            2e-2,
-        );
-        assert_close(
-            &inj_sk16.to_f32().unwrap(),
-            &inj_sk32.to_f32().unwrap(),
-            2e-2,
-            2e-2,
-        );
+        let (wide, r, ni) = (2048usize, 67usize, 3usize);
+        let mut weight = |n| {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * wide);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, wide, n).unwrap()
+        };
+        let down = weight(r);
+        let inj = weight(ni);
+        let (_, hn) = bf16_input(&ctx, &mut rng, 16 * wide);
+        for m in 1..=16 {
+            let dispatch = |name, tile: usize, threads| {
+                let act = Tensor::zeros(&ctx, &[m, r], DType::BF16).unwrap();
+                let logits = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
+                let pipe = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+                run(&ctx, |p| {
+                    p.dispatch_at(
+                        &pipe,
+                        &[
+                            hn.binding(),
+                            down.t.binding(),
+                            inj.t.binding(),
+                            act.binding(),
+                            logits.binding(),
+                        ],
+                        &[
+                            &u32_bytes(wide),
+                            &u32_bytes(r),
+                            &u32_bytes(ni),
+                            &u32_bytes(m),
+                            &u32_bytes(down.row_bytes),
+                            &u32_bytes(inj.row_bytes),
+                            &0.25f32.to_ne_bytes(),
+                        ],
+                        Grid::Threadgroups {
+                            groups: (r.div_ceil(tile) + ni.div_ceil(tile), 1, 1),
+                            threadgroup: (threads, 1, 1),
+                        },
+                    )
+                    .unwrap();
+                });
+                (act, logits)
+            };
+            let (a, i) = dispatch("qg_cmat_hc_down_silu_q8_0_n8_sk32", 8, 1024);
+            let (b, j) = dispatch("qg_cmat_hc_down_silu_q8_0_n8_sk16", 8, 512);
+            assert_close(&a.to_f32().unwrap(), &b.to_f32().unwrap(), 2e-2, 2e-2);
+            assert_close(&i.to_f32().unwrap(), &j.to_f32().unwrap(), 2e-2, 2e-2);
+            if ctx.max_workgroup_shared_memory() >= 32 * 1024 {
+                let (c, k) = dispatch("qg_cmat_hc_down_silu_q8_0_n16_sk32", 16, 1024);
+                assert_eq!(a.raw_bytes(), c.raw_bytes(), "down m={m}");
+                assert_eq!(i.raw_bytes(), k.raw_bytes(), "inject m={m}");
+            }
+        }
     }
 }
 

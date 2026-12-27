@@ -5111,7 +5111,9 @@ pub fn hc_read_fast_supports(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CmatHcMode {
     Off,
-    /// Default: NAX HC down (`n8_sk32`, 1024t/WG when supported, else `n8_sk16`) and NAX HC up.
+    /// Prefer the full Q8 tile when 1024 threads and 32 KiB of shared memory fit.
+    Auto,
+    /// Force eight columns for comparison with the full tile.
     Sk32,
     /// `LILY_QG_CMAT_HC=sk16`: NAX HC down (`n8_sk16`, 512t/WG) and NAX HC up for A/B testing.
     Sk16,
@@ -5126,7 +5128,8 @@ fn cmat_hc_mode() -> CmatHcMode {
         Some("0") => CmatHcMode::Off,
         Some("sk16") => CmatHcMode::Sk16,
         Some("up") => CmatHcMode::UpOnly,
-        _ => CmatHcMode::Sk32,
+        Some("sk32") => CmatHcMode::Sk32,
+        _ => CmatHcMode::Auto,
     })
 }
 
@@ -5150,7 +5153,7 @@ fn cmat_hc_down_select(
     {
         return None;
     }
-    let use_sk32 = mode == CmatHcMode::Sk32 && ctx.max_workgroup_invocations() >= 1024;
+    let use_sk32 = mode != CmatHcMode::Sk16 && ctx.max_workgroup_invocations() >= 1024;
     let tg = if use_sk32 { 1024 } else { 512 };
     let max_n = down.rows.max(inject.map_or(0, |i| i.rows));
     match down.ty {
@@ -5179,6 +5182,12 @@ fn cmat_hc_down_select(
                 max_n.checked_mul(rb / 2).and_then(|v| i32::try_from(v).ok()).is_some();
             if !(x_ok && w_ok) {
                 return None;
+            }
+            if mode == CmatHcMode::Auto
+                && use_sk32
+                && ctx.max_workgroup_shared_memory() >= 32 * 1024
+            {
+                return Some(("qg_cmat_hc_down_silu_q8_0_n16_sk32", 16, tg));
             }
             let name = if use_sk32 {
                 "qg_cmat_hc_down_silu_q8_0_n8_sk32"
