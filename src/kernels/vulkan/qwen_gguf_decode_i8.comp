@@ -54,6 +54,12 @@ void qgd_q6k_unpack8(u16vec4 lv, u16vec4 hv, uint lshift, uint hshift,
     const uint hw0 = pack32(hv.xy) >> hshift;
     const uint lw1 = pack32(lv.zw) >> lshift;
     const uint hw1 = pack32(hv.zw) >> hshift;
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8
+    // Merge the bit planes once per four codes. Each byte is in [0,63],
+    // so widening and recentering are exact before the original FP32 dot.
+    w0 = vec4(unpack8((lw0 & 0x0f0f0f0fu) | ((hw0 & 0x03030303u) << 4u))) - 32.0;
+    w1 = vec4(unpack8((lw1 & 0x0f0f0f0fu) | ((hw1 & 0x03030303u) << 4u))) - 32.0;
+#else
     const uint c02 = (lw0 & 0x000f000fu) | ((hw0 & 0x00030003u) << 4u);
     const uint c13 = ((lw0 >> 8u) & 0x000f000fu) | (((hw0 >> 8u) & 0x00030003u) << 4u);
     const uint c46 = (lw1 & 0x000f000fu) | ((hw1 & 0x00030003u) << 4u);
@@ -64,6 +70,7 @@ void qgd_q6k_unpack8(u16vec4 lv, u16vec4 hv, uint lshift, uint hshift,
     const f16vec2 f57 = uint16BitsToFloat16(unpack16(0x64006400u | c57)) - f16vec2(1056.0);
     w0 = vec4(float(f02.x), float(f13.x), float(f02.y), float(f13.y));
     w1 = vec4(float(f46.x), float(f57.x), float(f46.y), float(f57.y));
+#endif
 }
 
 float qgd_q6k_dot_task(uint64_t row, uint t, uint ib, uint ql_rel, uint qh_rel,
@@ -262,6 +269,9 @@ void main() {
 // Each subgroup owns one output row and processes 2 expert slots per round
 // (16 lanes/slot), preserving exact slot accumulation order, BF16 rounding
 // before score weighting, shared addition, and optional in-place HC injection.
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8
+#define KERNEL_qg_g16_moe_down2_q6_k_hc_inject
+#endif
 #if defined(KERNEL_qg_g16_moe_down2_q6_k) || defined(KERNEL_qg_g16_moe_down2_q6_k_hc_inject)
 void main() {
 #ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject

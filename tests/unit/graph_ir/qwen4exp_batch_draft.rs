@@ -333,7 +333,7 @@ fn gguf_moe_down2_row_parallel_matches_m1_and_cpu_across_verify_boundaries() {
     let mut rng = StdRng::seed_from_u64(0x2026_1226);
     let (experts, ff, h, used, g) = (8usize, 512usize, 130usize, 7usize, 4usize);
     let max_m = 24usize;
-    let boundary_ms = [4usize, 5, 7, 8, 9, 12, 16, 23, 24];
+    let boundary_ms = [4usize, 5, 6, 7, 8, 9, 12, 16, 23, 24];
 
     let make_blocks = |rng: &mut StdRng, ty: GgmlType, values: usize| -> Vec<u8> {
         let nb = values / ty.block_values();

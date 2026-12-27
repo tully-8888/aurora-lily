@@ -2486,8 +2486,12 @@ pub fn moe_down_hc_inject(
         }
         None => (hc.hyper, scores),
     };
-    let pipeline =
-        ctx.pipeline("qg_g16_moe_down2_q6_k_hc_inject", SOURCE, MslVersion::V3_1)?;
+    let name = if ctx.shader_int8() {
+        "qg_g16_moe_down2_q6_k_hc_inject_i8"
+    } else {
+        "qg_g16_moe_down2_q6_k_hc_inject"
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let inv_g = 1.0f32 / hc.g as f32;
     pass.dispatch_at(
         &pipeline,
