@@ -62,10 +62,11 @@ void qgd_q6k_unpack8(u16vec4 lv, u16vec4 hv, uint lshift, uint hshift,
     const uint p0 = (lw0 & 0x0f0f0f0fu) | ((hw0 & 0x03030303u) << 4u);
     const uint p1 = (lw1 & 0x0f0f0f0fu) | ((hw1 & 0x03030303u) << 4u);
 #ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8_wide
-    // Recenter in integer space like the generic Q6_K dot. The compiler
-    // can otherwise reassociate the float subtraction into its FMAs.
-    w0 = vec4(ivec4(unpack8(p0)) - 32);
-    w1 = vec4(ivec4(unpack8(p1)) - 32);
+    // Each byte is in [0,63]. Adding 96 cannot carry, and flipping
+    // the sign bit gives signed code - 32 before widening. Recenter
+    // before the float conversion to preserve the generic dot.
+    w0 = vec4(unpack8(int((p0 + 0x60606060u) ^ 0x80808080u)));
+    w1 = vec4(unpack8(int((p1 + 0x60606060u) ^ 0x80808080u)));
 #else
     w0 = vec4(unpack8(p0)) - 32.0;
     w1 = vec4(unpack8(p1)) - 32.0;
@@ -324,7 +325,7 @@ void main() {
     const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
 
     float combined = 0.0;
-    const uint rounds = (used + 1u) >> 1u;
+    const uint rounds = (used >> 1u) + (used & 1u);
     for (uint rnd = 0u; rnd < rounds; rnd++) {
         const uint s0 = rnd * 2u;
         const uint k0 = ri * used + s0;
@@ -334,10 +335,9 @@ void main() {
         const uint64_t x_base = arg(1) + 2u * uint64_t(slot) * uint64_t(F);
         float acc = qgd_q6k_dot_task(row, t, ib, ql_rel, qh_rel, lshift, hshift, x_base);
 #ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8_wide
-        // Each 16-lane slot must occupy the low half for subgroupAdd.
-        const float other = subgroupShuffleXor(acc, 16u);
+        // Preserve the generic subgroupAdd tree independently for both slots.
         const float sum0 = subgroupAdd(lane < 16u ? acc : 0.0);
-        const float sum1 = subgroupAdd(lane < 16u ? other : 0.0);
+        const float sum1 = subgroupAdd(lane >= 16u ? acc : 0.0);
 #else
         acc = qgd_reduce16(acc);
         const float sum0 = subgroupBroadcast(acc, 0u);
@@ -352,19 +352,14 @@ void main() {
             }
         }
     }
-#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject
-    float c = 0.0;
-    if (lane == 0u) {
-        c = combined;
-        if ((flags & 1u) != 0u) {
-            const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ri) : F32(arg(5)).v[ri];
-            const float gate = 1.0 / (1.0 + exp(-gl));
-            const float sh_v = bf16_value(U16(arg(4) + 2u * (uint64_t(ri) * uint64_t(H) + uint64_t(r))).v[0]);
-            c = qgd_padd(c, qgd_pmul(gate, sh_v));
-        }
-        c = qgd_round_bf16(c);
+    if (lane == 0u && (flags & 1u) != 0u) {
+        const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ri) : F32(arg(5)).v[ri];
+        const float gate = 1.0 / (1.0 + exp(-gl));
+        const float sh_v = bf16_value(U16(arg(4) + 2u * (uint64_t(ri) * H + r)).v[0]);
+        combined = qgd_padd(combined, qgd_pmul(gate, sh_v));
     }
-    const float b_val = subgroupBroadcastFirst(c);
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject
+    const float b_val = subgroupBroadcastFirst(qgd_round_bf16(combined));
     if (lane < G) {
         const float logit = BF16_LOAD(arg(7), ri * G + lane) * inv_g;
         const float weight = 2.0 / (1.0 + exp(-logit));
@@ -374,12 +369,6 @@ void main() {
     }
 #else
     if (lane == 0u) {
-        if ((flags & 1u) != 0u) {
-            const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ri) : F32(arg(5)).v[ri];
-            const float gate = 1.0 / (1.0 + exp(-gl));
-            const float sh_v = bf16_value(U16(arg(4) + 2u * (uint64_t(ri) * uint64_t(H) + uint64_t(r))).v[0]);
-            combined = qgd_padd(combined, qgd_pmul(gate, sh_v));
-        }
         U16(arg(6) + 2u * (uint64_t(ri) * uint64_t(H) + uint64_t(r))).v[0] = bf16_bits(combined);
     }
 #endif
