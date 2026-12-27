@@ -5133,6 +5133,23 @@ fn cmat_hc_mode() -> CmatHcMode {
     })
 }
 
+// The n8 reducer has one padding vector per split. At Vulkan's 16 KiB
+// shared-memory minimum it fits 16 splits, even with 1024 invocations.
+#[cfg(target_os = "linux")]
+fn cmat_hc_q8_tile(
+    mode: CmatHcMode,
+    threads: usize,
+    shared: usize,
+) -> (&'static str, usize, usize) {
+    if threads < 1024 || mode == CmatHcMode::Sk16 || shared < 32 * 33 * 16 {
+        ("qg_cmat_hc_down_silu_q8_0_n8_sk16", 8, 512)
+    } else if mode == CmatHcMode::Auto && shared >= 32 * 1024 {
+        ("qg_cmat_hc_down_silu_q8_0_n16_sk32", 16, 1024)
+    } else {
+        ("qg_cmat_hc_down_silu_q8_0_n8_sk32", 8, 1024)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn cmat_hc_down_select(
     ctx: &MetalContext,
@@ -5153,8 +5170,6 @@ fn cmat_hc_down_select(
     {
         return None;
     }
-    let use_sk32 = mode != CmatHcMode::Sk16 && ctx.max_workgroup_invocations() >= 1024;
-    let tg = if use_sk32 { 1024 } else { 512 };
     let max_n = down.rows.max(inject.map_or(0, |i| i.rows));
     match down.ty {
         GgmlType::Q8_0 => {
@@ -5183,18 +5198,11 @@ fn cmat_hc_down_select(
             if !(x_ok && w_ok) {
                 return None;
             }
-            if mode == CmatHcMode::Auto
-                && use_sk32
-                && ctx.max_workgroup_shared_memory() >= 32 * 1024
-            {
-                return Some(("qg_cmat_hc_down_silu_q8_0_n16_sk32", 16, tg));
-            }
-            let name = if use_sk32 {
-                "qg_cmat_hc_down_silu_q8_0_n8_sk32"
-            } else {
-                "qg_cmat_hc_down_silu_q8_0_n8_sk16"
-            };
-            Some((name, 8, tg))
+            Some(cmat_hc_q8_tile(
+                mode,
+                ctx.max_workgroup_invocations(),
+                ctx.max_workgroup_shared_memory(),
+            ))
         }
         GgmlType::Bf16 => {
             if k < 64 || !k.is_multiple_of(64) {

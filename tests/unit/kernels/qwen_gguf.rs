@@ -7150,6 +7150,20 @@ fn gemv_sets_mixed_q8_bf16_matches_separate() {
             )
             .unwrap();
         });
+        // A short indirect grid would drop the last Q8 rows and the tail set.
+        let q8 = Tensor::zeros(&ctx, &[m, n_q8], DType::BF16).unwrap();
+        let tail = Tensor::zeros(&ctx, &[m, n_bf1], DType::F32).unwrap();
+        let sets = [(&w_bf0, &y_bf0_mix), (&w_q8, &q8), (&w_bf1, &tail)];
+        let groups = gemv_sets_groups_x(&ctx, &tx, &sets, m, k).unwrap();
+        let cmd = [groups as u32, 1, 1];
+        let indirect =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&cmd), &[3], DType::U32)
+                .unwrap();
+        run(&ctx, |p| {
+            gemv_sets_indirect(&ctx, p, &tx, &sets, m, k, None, &indirect).unwrap();
+        });
+        assert_eq!(q8.contents(), y_q8_mix.contents(), "m={m} indirect q8");
+        assert_eq!(tail.contents(), y_bf1_mix.contents(), "m={m} indirect tail");
         assert_eq!(y_q8_ref.contents(), y_q8_mix.contents(), "m={m} q8");
         assert_close(
             &y_bf0_mix.to_f32().unwrap(),
@@ -9219,6 +9233,22 @@ fn qg_cmat_q8_0_timing() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn cmat_hc_q8_tile_respects_workgroup_limits() {
+    use CmatHcMode::{Auto, Sk16, Sk32};
+    let small = ("qg_cmat_hc_down_silu_q8_0_n8_sk16", 8, 512);
+    let half = ("qg_cmat_hc_down_silu_q8_0_n8_sk32", 8, 1024);
+    let full = ("qg_cmat_hc_down_silu_q8_0_n16_sk32", 16, 1024);
+    assert_eq!(cmat_hc_q8_tile(Auto, 1023, 32768), small);
+    assert_eq!(cmat_hc_q8_tile(Auto, 1024, 16895), small);
+    assert_eq!(cmat_hc_q8_tile(Auto, 1024, 16896), half);
+    assert_eq!(cmat_hc_q8_tile(Auto, 1024, 32767), half);
+    assert_eq!(cmat_hc_q8_tile(Auto, 1024, 32768), full);
+    assert_eq!(cmat_hc_q8_tile(Sk32, 1024, 32768), half);
+    assert_eq!(cmat_hc_q8_tile(Sk16, 1024, 32768), small);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn qg_cmat_hc_matches_cpu_and_is_row_invariant_m1_to_m16() {
     let ctx = ctx();
     if !ctx.matrix_units()
@@ -9488,7 +9518,9 @@ fn qg_cmat_hc_matches_cpu_and_is_row_invariant_m1_to_m16() {
 
     // Exercise partial final tiles and odd output strides independently of
     // automatic selection. Only changing the tile width must be bit-exact.
-    if ctx.max_workgroup_invocations() >= 1024 {
+    if ctx.max_workgroup_invocations() >= 1024
+        && ctx.max_workgroup_shared_memory() >= 32 * 33 * 16
+    {
         let (wide, r, ni) = (2048usize, 67usize, 3usize);
         let mut weight = |n| {
             let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * wide);
