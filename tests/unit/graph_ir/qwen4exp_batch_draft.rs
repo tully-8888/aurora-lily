@@ -558,9 +558,9 @@ fn gguf_moe_down2_row_parallel_matches_m1_and_cpu_across_verify_boundaries() {
 #[cfg(target_os = "linux")]
 #[test]
 fn gguf_cmat_chunk_plan_keeps_even_offsets_and_balanced_cmat_halves() {
-    use crate::moe_ffn::{GGUF_CMAT_CHUNK_MAX_ROWS, gguf_cmat_chunk_plan};
+    use crate::moe_ffn::{GGUF_PREFILL_TILE_ROWS, gguf_cmat_chunk_plan};
 
-    for m in 17..=GGUF_CMAT_CHUNK_MAX_ROWS {
+    for m in 17..=GGUF_PREFILL_TILE_ROWS {
         let (chunks, n) = gguf_cmat_chunk_plan(m);
         assert!((2..=4).contains(&n), "m={m} n={n}");
         let active = &chunks[..n];

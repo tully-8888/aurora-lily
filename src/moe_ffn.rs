@@ -350,15 +350,11 @@ pub(crate) fn linear_gemv_sets(
     Ok(())
 }
 
-/// Maximum row count routed through chunked cooperative-matrix GGUF GEMV
-/// (`qg_cmat_q8_0` / `qg_cmat_bf16`, `<= 16` rows per chunk) on NAX GPUs
-/// before handing off to the larger-tile `qg_gemm_q8_0_nt_nax_i8_direct` /
-/// BF16 prefill GEMMs. Measured on M5 Max (2026-12-26): at `m = 20..32`,
-/// `qg_gemm_q8_0_nt_nax_i8_direct` (64x64 tile, zero split-K) underfills 40
-/// cores and takes 29.0 ms vs 8.8..10.8 ms for two balanced `qg_cmat_q8_0`
-/// chunks.
+/// A full 64-row tile uses the prefill GEMM. This also keeps cached prefix
+/// blocks on the same Q8_0 activation quantization path as longer prompts.
+/// Smaller projections use balanced CMAT chunks to avoid underfilled GEMMs.
 #[cfg(target_os = "linux")]
-pub(crate) const GGUF_CMAT_CHUNK_MAX_ROWS: usize = 64;
+pub(crate) const GGUF_PREFILL_TILE_ROWS: usize = 64;
 
 /// Splits `m` (`17..=64`) into `<= 4` even-offset row chunks of size `<= 16`
 /// so balanced `m = 20..=32` shapes keep every chunk in `9..=16` (routing both
@@ -368,8 +364,8 @@ pub(crate) const GGUF_CMAT_CHUNK_MAX_ROWS: usize = 64;
 #[cfg(target_os = "linux")]
 pub(crate) fn gguf_cmat_chunk_plan(m: usize) -> ([usize; 4], usize) {
     debug_assert!(
-        m <= GGUF_CMAT_CHUNK_MAX_ROWS,
-        "gguf_cmat_chunk_plan requires m <= {GGUF_CMAT_CHUNK_MAX_ROWS}, got {m}"
+        m <= GGUF_PREFILL_TILE_ROWS,
+        "gguf_cmat_chunk_plan requires m <= {GGUF_PREFILL_TILE_ROWS}, got {m}"
     );
     let mut chunks = [0usize; 4];
     let mut len = 0usize;
@@ -405,7 +401,7 @@ fn gguf_project_sets_cmat_chunked(
 ) -> Result<bool> {
     if !ctx.matrix_units()
         || m <= qwen_gguf::GEMV_MAX_ROWS_CMAT
-        || m > GGUF_CMAT_CHUNK_MAX_ROWS
+        || m >= GGUF_PREFILL_TILE_ROWS
         || a.dtype() != DType::BF16
         || a.shape().len() != 2
     {
@@ -445,7 +441,7 @@ fn gguf_project_sets_cmat_chunked(
 
 /// Up to [`qwen_gguf::GEMV_MAX_ROWS`] rows (or [`qwen_gguf::GEMV_MAX_ROWS_WIDE`]
 /// / [`qwen_gguf::GEMV_MAX_ROWS_CMAT`] when every part supports it, and
-/// chunked `<= 16`-row CMAT dispatches up to [`GGUF_CMAT_CHUNK_MAX_ROWS`] on
+/// chunked `<= 16`-row CMAT dispatches below [`GGUF_PREFILL_TILE_ROWS`] on
 /// NAX GPUs) of `a` through GGUF layers that read it, by the GEMV in as few
 /// dispatches as their types and widths allow (dispatches of one level run one
 /// after another here); `false`, with nothing encoded, for more rows or affine
@@ -2770,7 +2766,7 @@ fn gguf_prefill_moe(
             io.dequant,
         )?;
         #[cfg(target_os = "linux")]
-        let shared_i8_batched = m > GGUF_CMAT_CHUNK_MAX_ROWS
+        let shared_i8_batched = m >= GGUF_PREFILL_TILE_ROWS
             && qwen_gguf::i8_dense_enabled(ctx)
             && io.x.dtype() == DType::BF16
             && io.x.shape().len() == 2
