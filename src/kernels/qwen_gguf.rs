@@ -6826,6 +6826,12 @@ pub fn gemv_q8_0_hc_inject(
         "qg_g16_gemv_q8_0_hc_inject_m7",
         "qg_g16_gemv_q8_0_hc_inject_m8",
     ];
+    const R1_NAMES: [&str; 4] = [
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m1",
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m2",
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m3",
+        "qg_g16_gemv_q8_0_r1_i8_hc_inject_m4",
+    ];
     const R4_NAMES: [&str; 4] = [
         "qg_g16_gemv_q8_0_r4_i8_hc_inject_m1",
         "qg_g16_gemv_q8_0_r4_i8_hc_inject_m2",
@@ -6834,7 +6840,11 @@ pub fn gemv_q8_0_hc_inject(
     ];
     let (name, tg_x, rows_per_tg) =
         if m <= 4 && n >= 1024 && ctx.shader_int8() && k.is_multiple_of(32) {
-            (R4_NAMES[m - 1], 64, 8)
+            if q8_gemv_r() == Q8GemvR::R4 {
+                (R4_NAMES[m - 1], 64, 8)
+            } else {
+                (R1_NAMES[m - 1], 128, 4)
+            }
         } else if n <= 1024 {
             (NAMES[m - 1], 64, 4)
         } else if m <= 4 {

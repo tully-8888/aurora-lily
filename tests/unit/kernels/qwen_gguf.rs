@@ -12579,11 +12579,10 @@ fn g16_gemv_q8_0_r4_i8_matches_cpu_and_is_row0_invariant() {
 }
 
 /// CPU parity and strict `m = 1..=4` bitwise row invariance for
-/// `qg_g16_gemv_q8_0_r4_i8_hc_inject_m1..m4` (routed by `gemv_q8_0_hc_inject`
-/// when `rows >= 1024`).
+/// narrow Q8 HC injection (R1 by default, R4 with `LILY_QG_Q8_R=4`).
 #[cfg(target_os = "linux")]
 #[test]
-fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
+fn g16_gemv_q8_0_i8_hc_inject_matches_unfused_and_is_row_invariant() {
     let ctx = ctx();
     if !ctx.shader_int8() {
         return;
@@ -12645,7 +12644,7 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
             assert_eq!(
                 &fused_bytes[r * row_bytes..(r + 1) * row_bytes],
                 want_row.as_slice(),
-                "r4_i8_hc_inject m={m} row={r} not bit-exact with m=1"
+                "Q8 HC inject m={m} row={r} not bit-exact with m=1"
             );
         }
         if !cmat_q8_0_auto_allowed(m) {
@@ -12670,7 +12669,7 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
             assert_eq!(
                 fused_bytes,
                 t_hyper_ref.raw_bytes(),
-                "r4_i8_hc_inject m={m} != unfused r4_i8 + hc_inject_bf16"
+                "Q8 HC inject m={m} != unfused GEMV + hc_inject_bf16"
             );
         }
         let mut cpu_ref = Vec::with_capacity(m * g * h);
