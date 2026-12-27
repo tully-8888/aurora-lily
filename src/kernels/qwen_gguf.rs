@@ -5982,6 +5982,11 @@ pub(crate) fn moe_grouped_i8_k_align(ty: GgmlType) -> usize {
 /// automatic routing.
 #[cfg(target_os = "linux")]
 pub fn moe_grouped_i8_supports(gate: GgmlType, down: GgmlType) -> bool {
+    // Quantizing the routed activations here changes greedy Q4_K_M output.
+    // Keep this mixed pair on the BF16 path. Homogeneous Q6_K still uses INT8.
+    if gate == GgmlType::Q4K && down == GgmlType::Q6K {
+        return false;
+    }
     let q2 = matches!(gate, GgmlType::Q2K | GgmlType::Iq2Xxs)
         || matches!(down, GgmlType::Q2K | GgmlType::Iq2Xxs);
     moe_grouped_i8_kernel_supports(gate, down) && (!q2 || moe_i8_q2_enabled())

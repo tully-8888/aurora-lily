@@ -261,6 +261,13 @@ Kernels live in `src/kernels/*.rs` (Rust dispatch) and
   gathered attention), `gdn` (token-serial `gdn_prefill_regscan`, chunked WY
   prefill, fused decode/verify + batched rollback replay), `hc` (4-stream
   read/inject), `ple` (n-gram gather).
+  For GGUF Q8_0 HC down, the 16-column, 32-split tile uses 32 KiB of shared
+  memory and 1,024 threads. Smaller devices retain the padded eight-column
+  tiles. `LILY_QG_CMAT_HC=sk32` or `sk16` selects an eight-column control
+  when hardware limits permit. Fused Q6_K down and HC injection dispatch one
+  workgroup grid slice per input row and use byte unpacking with shaderInt8.
+  Mixed Q4_K gate/up and Q6_K down keep BF16 grouped prefill to preserve
+  greedy outputs. The INT8 kernels remain available for explicit dispatch.
 - **Sampling, speculation, and vision:** `sample` (GPU penalties, top-k/top-p/
   min-p, Leviathan speculative sampling), `spec` + `qwen4_tree` (accept,
   rollback, Markov tree), `vision` (2D RoPE, bilinear pos-embed, NAX/M8/row4

@@ -10773,6 +10773,8 @@ fn moe_grouped_i8_iq4_xs_and_q6_k_match_cpu() {
         return;
     }
     assert!(moe_grouped_i8_supports(GgmlType::Iq4Xs, GgmlType::Q5K));
+    assert!(!moe_grouped_i8_supports(GgmlType::Q4K, GgmlType::Q6K));
+    assert!(moe_grouped_i8_kernel_supports(GgmlType::Q4K, GgmlType::Q6K));
     assert!(moe_grouped_i8_supports(GgmlType::Q5K, GgmlType::Q6K));
     assert!(moe_grouped_i8_supports(GgmlType::Q6K, GgmlType::Iq4Xs));
     assert!(moe_grouped_i8_supports(GgmlType::Iq4Xs, GgmlType::Iq4Xs));
@@ -11851,7 +11853,8 @@ fn g16_gemv_q8_0_r1_r2_i8_matches_cpu_and_r4_i8() {
         "qg_g16_gemv_q8_0_r4_i8_m8",
     ];
 
-    for cols in [256usize, 512, 2048] {
+    // A view starting two BF16 elements in is only four-byte aligned.
+    for (cols, start) in [(256usize, 0), (256, 2), (512, 0), (2048, 0)] {
         let ns = [35usize, 131];
         let raw0 = random_blocks(&mut rng, GgmlType::Q8_0, ns[0] * cols);
         let raw1 = random_blocks(&mut rng, GgmlType::Q8_0, ns[1] * cols);
@@ -11859,12 +11862,12 @@ fn g16_gemv_q8_0_r1_r2_i8_matches_cpu_and_r4_i8() {
         let w1 = QWeight::from_bytes(&ctx, &raw1, GgmlType::Q8_0, cols, ns[1]).unwrap();
         let c0 = decode(GgmlType::Q8_0, &raw0);
         let c1 = decode(GgmlType::Q8_0, &raw1);
-        let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 8 * cols);
+        let (x_all, tx_all) = bf16_input(&ctx, &mut rng, start + 8 * cols);
         let mut row0_ref: Option<Vec<u32>> = None;
 
         for m in 1..=8usize {
-            let x = &x_all[..m * cols];
-            let tx = tx_all.view(0, &[m * cols]).unwrap();
+            let x = &x_all[start..start + m * cols];
+            let tx = tx_all.view(start, &[m * cols]).unwrap();
             let e0 = expect_rows(&c0, cols, ns[0], x, m);
             let e1 = expect_rows(&c1, cols, ns[1], x, m);
 
