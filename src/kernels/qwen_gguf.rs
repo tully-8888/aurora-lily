@@ -5953,6 +5953,23 @@ fn moe_i8_q2_enabled() -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn moe_grouped_i8_k_align(ty: GgmlType) -> usize {
+    if matches!(
+        ty,
+        GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Q2K
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq4Xs
+    ) {
+        256usize
+    } else {
+        64usize
+    }
+}
+
 /// Whether [`moe_grouped_i8`] supports `(gate, down)` expert formats for
 /// automatic routing.
 #[cfg(target_os = "linux")]
@@ -6051,24 +6068,9 @@ pub fn moe_grouped_i8(
         up.ty,
         down.ty
     );
-    let k_align = |ty: GgmlType| {
-        if matches!(
-            ty,
-            GgmlType::Q4K
-                | GgmlType::Q5K
-                | GgmlType::Q6K
-                | GgmlType::Q2K
-                | GgmlType::Iq2Xxs
-                | GgmlType::Iq4Xs
-        ) {
-            256usize
-        } else {
-            64usize
-        }
-    };
     ensure!(
-        gate.cols.is_multiple_of(k_align(gate.ty))
-            && down.cols.is_multiple_of(k_align(down.ty))
+        gate.cols.is_multiple_of(moe_grouped_i8_k_align(gate.ty))
+            && down.cols.is_multiple_of(moe_grouped_i8_k_align(down.ty))
             && ff <= down.cols
             && ff.is_multiple_of(64)
             && hidden.is_multiple_of(64),

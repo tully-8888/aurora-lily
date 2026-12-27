@@ -2971,31 +2971,8 @@ fn gguf_prefill_moe(
             && down.cols == sc.down_cols()
             && inter.is_multiple_of(64)
             && dims.hidden.is_multiple_of(64)
-            && gate.cols.is_multiple_of(
-                if matches!(
-                    gate.ty,
-                    crate::gguf::GgmlType::Q4K
-                        | crate::gguf::GgmlType::Q5K
-                        | crate::gguf::GgmlType::Q2K
-                        | crate::gguf::GgmlType::Iq2Xxs
-                ) {
-                    256
-                } else {
-                    64
-                },
-            )
-            && down.cols.is_multiple_of(
-                if matches!(
-                    down.ty,
-                    crate::gguf::GgmlType::Q4K
-                        | crate::gguf::GgmlType::Q5K
-                        | crate::gguf::GgmlType::Q2K
-                ) {
-                    256
-                } else {
-                    64
-                },
-            )
+            && gate.cols.is_multiple_of(qwen_gguf::moe_grouped_i8_k_align(gate.ty))
+            && down.cols.is_multiple_of(qwen_gguf::moe_grouped_i8_k_align(down.ty))
             && gate.t.binding().1.is_multiple_of(2)
             && up.t.binding().1.is_multiple_of(2)
             && down.t.binding().1.is_multiple_of(2)
