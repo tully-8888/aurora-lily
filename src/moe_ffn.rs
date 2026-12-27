@@ -3318,9 +3318,10 @@ fn gguf_prefill_moe(
         && let Some(hc) = io.hc_inject
         && qwen_gguf::moe_down_hc_inject_supported(down, inter, &ms.ea, m, hc.g)
     {
-        qwen_gguf::moe_down_hc_inject(
+        qwen_gguf::moe_down_hc_inject_for_gate(
             ctx,
             pass,
+            gate.ty,
             down,
             inter,
             dims.hidden,

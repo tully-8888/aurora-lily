@@ -46,6 +46,10 @@ vec4 qgd_bf16_vec4(uvec2 p) {
     );
 }
 
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8_wide
+#define KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8
+#endif
+
 // Decodes 8 unscaled Q6_K weights from pre-loaded ql/qh u16vec4 values via
 // AGX dual-rate biased-FP16 (0x6400 | c - 1056.0).
 void qgd_q6k_unpack8(u16vec4 lv, u16vec4 hv, uint lshift, uint hshift,
@@ -55,10 +59,17 @@ void qgd_q6k_unpack8(u16vec4 lv, u16vec4 hv, uint lshift, uint hshift,
     const uint lw1 = pack32(lv.zw) >> lshift;
     const uint hw1 = pack32(hv.zw) >> hshift;
 #ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8
-    // Merge the bit planes once per four codes. Each byte is in [0,63],
-    // so widening and recentering are exact before the original FP32 dot.
-    w0 = vec4(unpack8((lw0 & 0x0f0f0f0fu) | ((hw0 & 0x03030303u) << 4u))) - 32.0;
-    w1 = vec4(unpack8((lw1 & 0x0f0f0f0fu) | ((hw1 & 0x03030303u) << 4u))) - 32.0;
+    const uint p0 = (lw0 & 0x0f0f0f0fu) | ((hw0 & 0x03030303u) << 4u);
+    const uint p1 = (lw1 & 0x0f0f0f0fu) | ((hw1 & 0x03030303u) << 4u);
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8_wide
+    // Recenter in integer space like the generic Q6_K dot. The compiler
+    // can otherwise reassociate the float subtraction into its FMAs.
+    w0 = vec4(ivec4(unpack8(p0)) - 32);
+    w1 = vec4(ivec4(unpack8(p1)) - 32);
+#else
+    w0 = vec4(unpack8(p0)) - 32.0;
+    w1 = vec4(unpack8(p1)) - 32.0;
+#endif
 #else
     const uint c02 = (lw0 & 0x000f000fu) | ((hw0 & 0x00030003u) << 4u);
     const uint c13 = ((lw0 >> 8u) & 0x000f000fu) | (((hw0 >> 8u) & 0x00030003u) << 4u);
@@ -73,6 +84,11 @@ void qgd_q6k_unpack8(u16vec4 lv, u16vec4 hv, uint lshift, uint hshift,
 #endif
 }
 
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8_wide
+#define QGD_DOT_FMA fma
+#else
+#define QGD_DOT_FMA qgd_pfma4
+#endif
 float qgd_q6k_dot_task(uint64_t row, uint t, uint ib, uint ql_rel, uint qh_rel,
                        uint lshift, uint hshift, uint64_t x_base) {
     const uint64_t b = row + uint64_t(t >> 3u) * 210u;
@@ -103,14 +119,22 @@ float qgd_q6k_dot_task(uint64_t row, uint t, uint ib, uint ql_rel, uint qh_rel,
         const vec4 x0 = qgd_bf16_vec4(xv.xy);
         const vec4 x1 = qgd_bf16_vec4(xv.zw);
         if (g < 2u) {
-            c_lo = qgd_pfma4(w0, x0, c_lo);
-            c_lo = qgd_pfma4(w1, x1, c_lo);
+            c_lo = QGD_DOT_FMA(w0, x0, c_lo);
+            c_lo = QGD_DOT_FMA(w1, x1, c_lo);
         } else {
-            c_hi = qgd_pfma4(w0, x0, c_hi);
-            c_hi = qgd_pfma4(w1, x1, c_hi);
+            c_hi = QGD_DOT_FMA(w0, x0, c_hi);
+            c_hi = QGD_DOT_FMA(w1, x1, c_hi);
         }
     }
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8_wide
+    // Match qg_dot_q6k_task, including the single final FMA and the
+    // non-precise local sums. Reassociating these changes greedy tokens.
+    const float sum0 = (c_lo.x + c_lo.y) + (c_lo.z + c_lo.w);
+    const float sum1 = (c_hi.x + c_hi.y) + (c_hi.z + c_hi.w);
+    return fma(sc1, sum1, sc0 * sum0);
+#else
     return qgd_padd(qgd_pmul(sc0, qgd_sum4(c_lo)), qgd_pmul(sc1, qgd_sum4(c_hi)));
+#endif
 }
 
 void qgd_q6k_dot_task_pair(uint64_t gate_row, uint64_t up_row, uint t, uint ib,
@@ -309,9 +333,16 @@ void main() {
         const uint64_t row = arg(0) + (uint64_t(e) * H + r) * uint64_t(row_bytes);
         const uint64_t x_base = arg(1) + 2u * uint64_t(slot) * uint64_t(F);
         float acc = qgd_q6k_dot_task(row, t, ib, ql_rel, qh_rel, lshift, hshift, x_base);
+#ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject_i8_wide
+        // Each 16-lane slot must occupy the low half for subgroupAdd.
+        const float other = subgroupShuffleXor(acc, 16u);
+        const float sum0 = subgroupAdd(lane < 16u ? acc : 0.0);
+        const float sum1 = subgroupAdd(lane < 16u ? other : 0.0);
+#else
         acc = qgd_reduce16(acc);
         const float sum0 = subgroupBroadcast(acc, 0u);
         const float sum1 = subgroupBroadcast(acc, 16u);
+#endif
         if (lane == 0u) {
             const float v0 = qgd_pmul(F32(arg(3)).v[k0], qgd_round_bf16(sum0));
             combined = qgd_padd(combined, v0);

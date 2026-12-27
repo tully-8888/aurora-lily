@@ -8070,8 +8070,13 @@ fn moe_hc_inject_epilogues_match_unfused() {
         QWeight::from_bytes(&ctx, &raw_u, GgmlType::Q6K, 256, experts * ff).unwrap();
     let wd = QWeight::from_bytes(&ctx, &raw_d, GgmlType::Q6K, ff, experts * h).unwrap();
 
-    // 1. moe_down_hc_inject (m = 1, 2)
-    for m in [1usize, 2] {
+    // Mixed Q4_K/Q6_K verify above four rows must preserve the generic
+    // Q6_K reduction even when it shares a dispatch with HC injection.
+    for m in [1usize, 2, 5, 8, 23] {
+        let wide = m > GEMV_MAX_ROWS;
+        if wide && !ctx.shader_int8() {
+            continue;
+        }
         let (_, tact) = bf16_input(&ctx, &mut rng, m * used * ff);
         let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
         let (_, tsg) = bf16_input(&ctx, &mut rng, m);
@@ -8092,21 +8097,52 @@ fn moe_hc_inject_epilogues_match_unfused() {
         let tsc = Tensor::from_f32(&ctx, &scores, &[m * used]).unwrap();
         let t_branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
         run(&ctx, |p| {
-            moe_down(
-                &ctx,
-                p,
-                &wd,
-                ff,
-                h,
-                &tact,
-                &tsel,
-                &tsc,
-                Some(SharedAdd { out: &tsh, gate: &tsg }),
-                &t_branch,
-                m,
-                used,
-            )
-            .unwrap();
+            if wide {
+                let generic =
+                    ctx.pipeline("qg_moe_down_q6_k", SOURCE, MslVersion::V3_1).unwrap();
+                p.dispatch_at(
+                    &generic,
+                    &[
+                        wd.t.binding(),
+                        tact.binding(),
+                        tsel.binding(),
+                        tsc.binding(),
+                        tsh.binding(),
+                        tsg.binding(),
+                        t_branch.binding(),
+                    ],
+                    &[
+                        &u32_bytes(ff),
+                        &u32_bytes(h),
+                        &u32_bytes(wd.row_bytes),
+                        &u32_bytes(used),
+                        &u32_bytes(3),
+                        &u32_bytes(experts),
+                        &u32_bytes(m),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (h.div_ceil(8), m, 1),
+                        threadgroup: (256, 1, 1),
+                    },
+                )
+                .unwrap();
+            } else {
+                moe_down(
+                    &ctx,
+                    p,
+                    &wd,
+                    ff,
+                    h,
+                    &tact,
+                    &tsel,
+                    &tsc,
+                    Some(SharedAdd { out: &tsh, gate: &tsg }),
+                    &t_branch,
+                    m,
+                    used,
+                )
+                .unwrap();
+            }
             p.memory_barrier().unwrap();
             crate::kernels::hc::hc_inject_bf16(
                 &ctx,
@@ -8118,9 +8154,10 @@ fn moe_hc_inject_epilogues_match_unfused() {
                 g,
             )
             .unwrap();
-            moe_down_hc_inject(
+            moe_down_hc_inject_for_gate(
                 &ctx,
                 p,
+                GgmlType::Q4K,
                 &wd,
                 ff,
                 h,

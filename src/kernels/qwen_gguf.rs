@@ -2447,6 +2447,30 @@ pub fn moe_down_hc_inject(
     m: usize,
     used: usize,
 ) -> Result<()> {
+    moe_down_hc_inject_for_gate(
+        ctx, pass, down.ty, down, ff, hidden, act, sel, scores, shared, hc, m, used,
+    )
+}
+
+// Mixed Q4_K/Q6_K verify historically used the generic Q6_K dot above four
+// rows. Preserve its reduction order without giving up the row-parallel grid.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_down_hc_inject_for_gate(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate_ty: GgmlType,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    act: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: Option<SharedAdd<'_>>,
+    hc: HcInjectTarget<'_>,
+    m: usize,
+    used: usize,
+) -> Result<()> {
     ensure!(
         moe_down_hc_inject_supported(down, ff, act, m, hc.g),
         "moe_down_hc_inject unsupported shape"
@@ -2486,10 +2510,12 @@ pub fn moe_down_hc_inject(
         }
         None => (hc.hyper, scores),
     };
-    let name = if ctx.shader_int8() {
-        "qg_g16_moe_down2_q6_k_hc_inject_i8"
-    } else {
+    let name = if !ctx.shader_int8() {
         "qg_g16_moe_down2_q6_k_hc_inject"
+    } else if gate_ty == GgmlType::Q4K && m > GEMV_MAX_ROWS {
+        "qg_g16_moe_down2_q6_k_hc_inject_i8_wide"
+    } else {
+        "qg_g16_moe_down2_q6_k_hc_inject_i8"
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let inv_g = 1.0f32 / hc.g as f32;
